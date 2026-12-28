@@ -329,7 +329,9 @@ export default function lspExtension(pi: ExtensionAPI) {
   const treeSitterProxy = lazy(getTreeSitter);
   const workspaceIndexProxy = lazy(getWorkspaceIndex);
 
-  pi.registerTool(createDiagnosticsTool(managerProxy, treeSitterProxy));
+  pi.registerTool(createDiagnosticsTool(managerProxy, treeSitterProxy, {
+    ensureOpenForDiagnostics: (filePath) => getFileSync().ensureOpenForDiagnostics(filePath),
+  }));
   pi.registerTool(createHoverTool(managerProxy, treeSitterProxy));
   pi.registerTool(createDefinitionTool(managerProxy, treeSitterProxy, workspaceIndexProxy));
   pi.registerTool(createReferencesTool(managerProxy, treeSitterProxy));

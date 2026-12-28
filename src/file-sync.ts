@@ -109,6 +109,43 @@ export class FileSync {
   }
 
   /**
+   * Ensure a document is open before requesting diagnostics. Unlike read-event
+   * synchronization, diagnostics may start the language server. An already-open
+   * document is left untouched so its live buffer is not overwritten from disk.
+   */
+  async ensureOpenForDiagnostics(filePath: string): Promise<void> {
+    const absPath = this.manager.resolvePath(filePath);
+    const uri = this.manager.getFileUri(absPath);
+
+    if (this.tracked.has(uri)) {
+      this.touchAndEvict(uri);
+      return;
+    }
+
+    const languageId = this.manager.getLanguageId(absPath);
+    if (!languageId) return;
+
+    const client = await this.manager.getClientForFile(absPath).catch(() => null);
+    if (!client) return;
+
+    try {
+      const content = await readFile(absPath, "utf-8");
+      // Another diagnostics/read/write call may have opened the document while
+      // the client or file read was pending. Never replace that live buffer.
+      if (this.tracked.has(uri)) {
+        this.touchAndEvict(uri);
+        return;
+      }
+      const doc: TrackedDocument = { uri, languageId, version: 1 };
+      this.tracked.set(uri, doc);
+      client.didOpen(uri, languageId, doc.version, content);
+      this.touchAndEvict(uri);
+    } catch {
+      // File might not exist or be unreadable — preserve existing no-throw behavior.
+    }
+  }
+
+  /**
    * Handle a file being written/edited — sends didOpen or didChange.
    * Called from tool_result handler for `write` and `edit` tools.
    */

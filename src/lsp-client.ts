@@ -57,6 +57,8 @@ export class LspClient {
   private connection: MessageConnection | null = null;
   private _serverCapabilities: ServerCapabilities | null = null;
   private _diagnostics: Map<string, Diagnostic[]> = new Map();
+  private _editGenerations: Map<string, number> = new Map();
+  private _publishedGenerations: Map<string, number> = new Map();
   private _initialized = false;
   private _disposed = false;
   /** True if connected to a daemon socket (server init handled by daemon) */
@@ -94,6 +96,28 @@ export class LspClient {
     return new Map(this._diagnostics);
   }
 
+  /** Whether this document has published diagnostics since it was opened. */
+  hasReceivedPublish(uri: string): boolean {
+    return this._publishedGenerations.has(uri);
+  }
+
+  /** Whether the latest publish corresponds to the latest didOpen/didChange. */
+  hasFreshDiagnostics(uri: string): boolean {
+    const published = this._publishedGenerations.get(uri);
+    return published !== undefined && published === (this._editGenerations.get(uri) ?? 0);
+  }
+
+  /** Number of documents with a diagnostics publish since their latest open. */
+  get publishedFileCount(): number {
+    return this._publishedGenerations.size;
+  }
+
+  private resetDiagnosticsTracking(uri: string): void {
+    this._diagnostics.delete(uri);
+    this._editGenerations.delete(uri);
+    this._publishedGenerations.delete(uri);
+  }
+
   /** Start the LSP server and perform the initialize handshake */
   async start(): Promise<void> {
     if (this._initialized || this._disposed) return;
@@ -114,6 +138,7 @@ export class LspClient {
       "textDocument/publishDiagnostics",
       (params: PublishDiagnosticsParams) => {
         this._diagnostics.set(params.uri, params.diagnostics);
+        this._publishedGenerations.set(params.uri, this._editGenerations.get(params.uri) ?? 0);
       }
     );
 
@@ -376,6 +401,8 @@ export class LspClient {
 
   /** Notify server of a newly opened document */
   didOpen(uri: string, languageId: string, version: number, text: string): void {
+    this.resetDiagnosticsTracking(uri);
+    this._editGenerations.set(uri, 1);
     this.sendNotification("textDocument/didOpen", {
       textDocument: { uri, languageId, version, text },
     });
@@ -383,6 +410,7 @@ export class LspClient {
 
   /** Notify server of a document change (full content sync) */
   didChange(uri: string, version: number, text: string): void {
+    this._editGenerations.set(uri, (this._editGenerations.get(uri) ?? 0) + 1);
     this.sendNotification("textDocument/didChange", {
       textDocument: { uri, version },
       contentChanges: [{ text }],
@@ -399,6 +427,7 @@ export class LspClient {
 
   /** Notify server of a closed document */
   didClose(uri: string): void {
+    this.resetDiagnosticsTracking(uri);
     this.sendNotification("textDocument/didClose", {
       textDocument: { uri },
     });

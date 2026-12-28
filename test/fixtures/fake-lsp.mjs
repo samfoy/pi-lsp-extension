@@ -1,12 +1,49 @@
 // Minimal LSP server over stdio for tests: answers initialize and hover, null for anything else.
+// Set FAKE_LSP_DIAGNOSTICS=empty or content to publish on didOpen/didChange.
+// FAKE_LSP_DIAGNOSTICS_DELAY_MS delays those publications; content mode reports lines containing ERROR.
 let buf = Buffer.alloc(0);
+const documents = new Map();
+const diagnosticsMode = process.env.FAKE_LSP_DIAGNOSTICS ?? "none";
+const configuredDelay = Number(process.env.FAKE_LSP_DIAGNOSTICS_DELAY_MS ?? 0);
+const diagnosticsDelayMs = Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : 0;
 const send = (msg) => {
   const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...msg }));
   process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
   process.stdout.write(body);
 };
+const publishDiagnostics = (uri, text) => {
+  if (diagnosticsMode === "none") return;
+  const diagnostics = diagnosticsMode === "content" && text.includes("ERROR")
+    ? [{
+        range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+        severity: 1,
+        source: "fake-lsp",
+        message: `fake error: ${text.trim()}`,
+      }]
+    : [];
+  setTimeout(() => {
+    send({ method: "textDocument/publishDiagnostics", params: { uri, diagnostics } });
+  }, diagnosticsDelayMs);
+};
 const handle = ({ id, method, params }) => {
   if (method === "exit") process.exit(0);
+  if (method === "textDocument/didOpen") {
+    const { uri, text } = params.textDocument;
+    documents.set(uri, text);
+    publishDiagnostics(uri, text);
+    return;
+  }
+  if (method === "textDocument/didChange") {
+    const uri = params.textDocument.uri;
+    const text = params.contentChanges.at(-1)?.text ?? documents.get(uri) ?? "";
+    documents.set(uri, text);
+    publishDiagnostics(uri, text);
+    return;
+  }
+  if (method === "textDocument/didClose") {
+    documents.delete(params.textDocument.uri);
+    return;
+  }
   if (id === undefined || !method) return;
   if (method === "initialize") send({ id, result: { capabilities: { hoverProvider: true } } });
   else if (method === "textDocument/hover") {
