@@ -9,7 +9,7 @@
  * prevent unbounded memory growth in the LSP server during long sessions.
  */
 
-import { readFile } from "node:fs/promises";
+import fsPromises from "node:fs/promises";
 import { LspManager } from "./lsp-manager.js";
 import type { TreeSitterManager } from "./tree-sitter/parser-manager.js";
 import type { WorkspaceIndex } from "./tree-sitter/workspace-index.js";
@@ -19,6 +19,8 @@ export type SyntheticDotChecker = (uri: string) => boolean;
 
 /** Max open documents tracked simultaneously. Oldest are closed via didClose. */
 const MAX_TRACKED_DOCUMENTS = 100;
+const DIAGNOSTICS_STARTUP_TIMEOUT_MS = 10_000;
+const DIAGNOSTICS_STARTUP_POLL_MS = 25;
 
 interface TrackedDocument {
   uri: string;
@@ -98,7 +100,13 @@ export class FileSync {
     if (!client) return;
 
     try {
-      const content = await readFile(absPath, "utf-8");
+      const content = await fsPromises.readFile(absPath, "utf-8");
+      // Diagnostics may have opened the document while this read was pending.
+      // Preserve that live buffer instead of issuing a duplicate didOpen.
+      if (this.tracked.has(uri)) {
+        this.touchAndEvict(uri);
+        return;
+      }
       const doc: TrackedDocument = { uri, languageId, version: 1 };
       this.tracked.set(uri, doc);
       client.didOpen(uri, languageId, doc.version, content);
@@ -124,12 +132,24 @@ export class FileSync {
 
     const languageId = this.manager.getLanguageId(absPath);
     if (!languageId) return;
+    if (!this.manager.getConfiguredLanguages().includes(languageId)) return;
 
-    const client = await this.manager.getClientForFile(absPath).catch(() => null);
-    if (!client) return;
+    let client = await this.manager.getClientForFile(absPath).catch(() => null);
+    const startupDeadline = Date.now() + DIAGNOSTICS_STARTUP_TIMEOUT_MS;
+    while (!client) {
+      client = this.manager.getRunningClient(languageId);
+      if (client) break;
+      if (!this.manager.isServerStarting(languageId)) {
+        throw new Error(`LSP server for ${languageId} failed to initialize; diagnostics cannot open ${absPath}`);
+      }
+      if (Date.now() >= startupDeadline) {
+        throw new Error(`Timed out waiting for the ${languageId} LSP server to start; diagnostics cannot open ${absPath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, DIAGNOSTICS_STARTUP_POLL_MS));
+    }
 
     try {
-      const content = await readFile(absPath, "utf-8");
+      const content = await fsPromises.readFile(absPath, "utf-8");
       // Another diagnostics/read/write call may have opened the document while
       // the client or file read was pending. Never replace that live buffer.
       if (this.tracked.has(uri)) {
@@ -185,7 +205,7 @@ export class FileSync {
     if (!client) return;
 
     try {
-      const content = await readFile(absPath, "utf-8");
+      const content = await fsPromises.readFile(absPath, "utf-8");
       const existing = this.tracked.get(uri);
 
       if (existing) {

@@ -59,6 +59,8 @@ export class LspClient {
   private _diagnostics: Map<string, Diagnostic[]> = new Map();
   private _editGenerations: Map<string, number> = new Map();
   private _publishedGenerations: Map<string, number> = new Map();
+  /** No-version publishes for these URIs cannot safely establish freshness. */
+  private _uncertainPublishFreshness: Set<string> = new Set();
   private _initialized = false;
   private _disposed = false;
   /** True if connected to a daemon socket (server init handled by daemon) */
@@ -137,8 +139,22 @@ export class LspClient {
     this.connection.onNotification(
       "textDocument/publishDiagnostics",
       (params: PublishDiagnosticsParams) => {
+        const editGeneration = this._editGenerations.get(params.uri);
+        // A closed document has no current generation. Its late publish must
+        // not recreate readiness or be cached for a future open of the URI.
+        if (editGeneration === undefined) return;
+
         this._diagnostics.set(params.uri, params.diagnostics);
-        this._publishedGenerations.set(params.uri, this._editGenerations.get(params.uri) ?? 0);
+        if (this._uncertainPublishFreshness.has(params.uri)) {
+          // An older publication was in flight when this edit/lifecycle began.
+          // Without a document version, neither this nor a later publication
+          // can reliably prove freshness. Keep the document explicitly stale.
+          if (!this._publishedGenerations.has(params.uri)) {
+            this._publishedGenerations.set(params.uri, editGeneration - 1);
+          }
+          return;
+        }
+        this._publishedGenerations.set(params.uri, editGeneration);
       }
     );
 
@@ -401,6 +417,9 @@ export class LspClient {
 
   /** Notify server of a newly opened document */
   didOpen(uri: string, languageId: string, version: number, text: string): void {
+    if (this._editGenerations.has(uri)) {
+      this._uncertainPublishFreshness.add(uri);
+    }
     this.resetDiagnosticsTracking(uri);
     this._editGenerations.set(uri, 1);
     this.sendNotification("textDocument/didOpen", {
@@ -410,7 +429,11 @@ export class LspClient {
 
   /** Notify server of a document change (full content sync) */
   didChange(uri: string, version: number, text: string): void {
-    this._editGenerations.set(uri, (this._editGenerations.get(uri) ?? 0) + 1);
+    const previousGeneration = this._editGenerations.get(uri) ?? 0;
+    if (this._publishedGenerations.get(uri) !== previousGeneration) {
+      this._uncertainPublishFreshness.add(uri);
+    }
+    this._editGenerations.set(uri, previousGeneration + 1);
     this.sendNotification("textDocument/didChange", {
       textDocument: { uri, version },
       contentChanges: [{ text }],
@@ -427,6 +450,9 @@ export class LspClient {
 
   /** Notify server of a closed document */
   didClose(uri: string): void {
+    // A no-version publication from the closed lifecycle may arrive after a
+    // future reopen. Conservatively keep that lifecycle pending indefinitely.
+    this._uncertainPublishFreshness.add(uri);
     this.resetDiagnosticsTracking(uri);
     this.sendNotification("textDocument/didClose", {
       textDocument: { uri },

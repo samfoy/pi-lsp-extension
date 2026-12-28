@@ -111,7 +111,15 @@ export function createDiagnosticsTool(
         return executeWorkspaceDiagnostics(manager);
       }
       if (options.ensureOpenForDiagnostics) {
-        await options.ensureOpenForDiagnostics(filePath).catch(() => {});
+        try {
+          await options.ensureOpenForDiagnostics(filePath);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          return diagnosticsReadinessError(
+            `Diagnostics could not open ${filePath}: ${reason}. This is not a clean result; retry after the LSP server starts successfully.`,
+            { count: 0, ready: false, pending: true },
+          );
+        }
       }
       const client = await manager.getClientForFile(filePath).catch(() => null);
 

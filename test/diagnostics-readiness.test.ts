@@ -23,6 +23,7 @@ async function createLspHarness(
   t: TestContext,
   fakeEnv: Record<string, string>,
   timeouts: TestTimeouts = {},
+  prestart = true,
 ) {
   const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-diagnostics-readiness-"));
   const server: ServerConfig = {
@@ -45,11 +46,13 @@ async function createLspHarness(
   });
 
   let client: LspClient | null = null;
-  for (let attempt = 0; attempt < 100 && !client; attempt++) {
-    client = await manager.getClientForFile(join(rootDir, "startup.py"));
-    if (!client) await sleep(10);
+  if (prestart) {
+    for (let attempt = 0; attempt < 100 && !client; attempt++) {
+      client = await manager.getClientForFile(join(rootDir, "startup.py"));
+      if (!client) await sleep(10);
+    }
+    assert.ok(client, "fake LSP server did not start");
   }
-  assert.ok(client, "fake LSP server did not start");
   return { rootDir, manager, fileSync, client, tool };
 }
 
@@ -109,6 +112,92 @@ test("LspClient tracks internal publish generations and resets them on close/reo
   assert.equal(client.publishedFileCount, 0);
 });
 
+test("a delayed pre-edit empty publish cannot satisfy the current edit generation", () => {
+  const notifications = new Map<string, (params: any) => void>();
+  const client = new LspClient({
+    command: "unused",
+    args: [],
+    rootDir: process.cwd(),
+    languageId: "python",
+  });
+  (client as any).connection = {
+    sendNotification() {},
+    onNotification(method: string, handler: (params: any) => void) { notifications.set(method, handler); },
+    onRequest() {},
+    onError() {},
+    onClose() {},
+  };
+  (client as any)._initialized = true;
+  (client as any).registerConnectionHandlers();
+  const publish = notifications.get("textDocument/publishDiagnostics")!;
+  const uri = "file:///workspace/in-flight.py";
+
+  client.didOpen(uri, "python", 1, "value = 1\n");
+  client.didChange(uri, 2, "ERROR = 'current'\n");
+  publish({ uri, diagnostics: [] });
+
+  assert.equal(client.hasReceivedPublish(uri), true);
+  assert.equal(client.hasFreshDiagnostics(uri), false, "generation 1 publish was relabeled as generation 2");
+});
+
+test("a publish arriving after didClose cannot repopulate readiness", () => {
+  const notifications = new Map<string, (params: any) => void>();
+  const client = new LspClient({
+    command: "unused",
+    args: [],
+    rootDir: process.cwd(),
+    languageId: "python",
+  });
+  (client as any).connection = {
+    sendNotification() {},
+    onNotification(method: string, handler: (params: any) => void) { notifications.set(method, handler); },
+    onRequest() {},
+    onError() {},
+    onClose() {},
+  };
+  (client as any)._initialized = true;
+  (client as any).registerConnectionHandlers();
+  const publish = notifications.get("textDocument/publishDiagnostics")!;
+  const uri = "file:///workspace/closed.py";
+
+  client.didOpen(uri, "python", 1, "value = 1\n");
+  client.didClose(uri);
+  publish({ uri, diagnostics: [] });
+
+  assert.equal(client.hasReceivedPublish(uri), false);
+  assert.equal(client.hasFreshDiagnostics(uri), false);
+  assert.equal(client.publishedFileCount, 0);
+});
+
+test("a pre-close publish cannot be attributed to a reopened document", () => {
+  const notifications = new Map<string, (params: any) => void>();
+  const client = new LspClient({
+    command: "unused",
+    args: [],
+    rootDir: process.cwd(),
+    languageId: "python",
+  });
+  (client as any).connection = {
+    sendNotification() {},
+    onNotification(method: string, handler: (params: any) => void) { notifications.set(method, handler); },
+    onRequest() {},
+    onError() {},
+    onClose() {},
+  };
+  (client as any)._initialized = true;
+  (client as any).registerConnectionHandlers();
+  const publish = notifications.get("textDocument/publishDiagnostics")!;
+  const uri = "file:///workspace/reopened.py";
+
+  client.didOpen(uri, "python", 1, "value = 1\n");
+  client.didClose(uri);
+  client.didOpen(uri, "python", 1, "ERROR = 'reopened'\n");
+  publish({ uri, diagnostics: [] });
+
+  assert.equal(client.hasReceivedPublish(uri), true);
+  assert.equal(client.hasFreshDiagnostics(uri), false, "old lifecycle publish was relabeled after reopen");
+});
+
 test("first diagnostics call opens a never-read dirty file and returns its real error", { timeout: 10_000 }, async (t) => {
   const { rootDir, fileSync, client, tool } = await createLspHarness(t, {
     FAKE_LSP_DIAGNOSTICS: "content",
@@ -125,8 +214,35 @@ test("first diagnostics call opens a never-read dirty file and returns its real 
   assert.doesNotMatch(text, /No diagnostics \(clean\)/);
   assert.equal(fileSync.trackedCount, 1, "diagnostics did not open the untracked file");
   assert.equal(fileSync.getTrackedVersion(uri), 1);
+  assert.ok(client);
   assert.equal(client.hasReceivedPublish(uri), true);
   assert.equal(client.hasFreshDiagnostics(uri), true);
+  assert.equal(result.details.ready, true);
+});
+
+test("first diagnostics call with a cold language server opens the file and returns fresh diagnostics", { timeout: 10_000 }, async (t) => {
+  const { rootDir, manager, fileSync, client, tool } = await createLspHarness(t, {
+    FAKE_LSP_DIAGNOSTICS: "content",
+    FAKE_LSP_DIAGNOSTICS_DELAY_MS: "30",
+  }, {}, false);
+  const filePath = join(rootDir, "cold.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "ERROR = 'cold'\n");
+  assert.equal(client, null);
+  assert.equal(manager.getRunningClient("python"), null);
+
+  const result = await execute(tool, filePath);
+  let runningClient = manager.getRunningClient("python");
+  for (let attempt = 0; attempt < 100 && !runningClient; attempt++) {
+    await sleep(10);
+    runningClient = manager.getRunningClient("python");
+  }
+
+  assert.ok(runningClient, "first diagnostics call did not initialize the cold server");
+  assert.match(resultText(result), /fake error: ERROR = 'cold'/);
+  assert.doesNotMatch(resultText(result), /No diagnostics \(clean\)/);
+  assert.equal(fileSync.getTrackedVersion(uri), 1, "first call did not issue didOpen");
+  assert.equal(runningClient.hasFreshDiagnostics(uri), true);
   assert.equal(result.details.ready, true);
 });
 
@@ -141,6 +257,7 @@ test("a clean file is clean only after an actual empty publish", { timeout: 10_0
 
   const result = await execute(tool, filePath);
 
+  assert.ok(client);
   assert.match(resultText(result), /No diagnostics \(clean\)/);
   assert.equal(client.hasReceivedPublish(uri), true, "clean was returned before publishDiagnostics");
   assert.equal(client.hasFreshDiagnostics(uri), true);
@@ -201,6 +318,7 @@ test("after didChange, diagnostics wait for the new generation instead of return
   await fileSync.handleFileWrite(filePath);
   const result = await execute(tool, filePath);
 
+  assert.ok(client);
   assert.match(resultText(result), /No diagnostics \(clean\)/);
   assert.doesNotMatch(resultText(result), /ERROR = 'old'/);
   assert.equal(client.hasFreshDiagnostics(uri), true);
@@ -247,6 +365,32 @@ test("a post-edit freshness timeout never turns a stale empty publish into clean
   assert.equal(result.details.freshness_pending, true);
   assert.equal(result.details.ready, false);
   assert.match(text, /not (?:a )?clean/i);
+  assert.doesNotMatch(text, /No diagnostics \(clean\)/);
+});
+
+test("an in-flight pre-edit empty publish leaves post-edit diagnostics pending instead of false-clean", { timeout: 10_000 }, async (t) => {
+  const { rootDir, fileSync, client, tool } = await createLspHarness(t, {
+    FAKE_LSP_DIAGNOSTICS: "content",
+    FAKE_LSP_DIAGNOSTICS_OPEN_DELAY_MS: "30",
+    FAKE_LSP_DIAGNOSTICS_CHANGE_DELAY_MS: "250",
+  }, { freshPublishTimeoutMs: 60 });
+  const filePath = join(rootDir, "in-flight-empty.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "value = 1\n");
+  await fileSync.ensureOpenForDiagnostics(filePath);
+
+  writeFileSync(filePath, "ERROR = 'current'\n");
+  await fileSync.handleFileWrite(filePath);
+  const result = await execute(tool, filePath);
+  const text = resultText(result);
+
+  assert.ok(client);
+  assert.equal(client.hasReceivedPublish(uri), true, "the delayed generation 1 publish should have arrived");
+  assert.equal(client.hasFreshDiagnostics(uri), false, "the old publish cannot establish generation 2 freshness");
+  assert.equal(result.isError, true);
+  assert.equal(result.details.ready, false);
+  assert.equal(result.details.freshness_pending, true);
+  assert.match(text, /not (?:a )?clean|stale/i);
   assert.doesNotMatch(text, /No diagnostics \(clean\)/);
 });
 

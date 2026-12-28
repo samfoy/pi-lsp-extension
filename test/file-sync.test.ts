@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -34,7 +35,7 @@ class RecordingClient {
   }
 }
 
-function createFileSync(t: TestContext): { rootDir: string; client: RecordingClient; fileSync: FileSync } {
+function createFileSync(t: TestContext, maxTracked?: number): { rootDir: string; client: RecordingClient; fileSync: FileSync } {
   const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-file-sync-"));
   t.after(() => rmSync(rootDir, { recursive: true, force: true }));
 
@@ -45,9 +46,17 @@ function createFileSync(t: TestContext): { rootDir: string; client: RecordingCli
     getLanguageId: (filePath: string) => filePath.endsWith(".py") ? "python" : undefined,
     getRunningClient: () => client as unknown as LspClient,
     getClientForFile: async () => client as unknown as LspClient,
+    getConfiguredLanguages: () => ["python"],
+    isServerStarting: () => false,
   } as unknown as LspManager;
 
-  return { rootDir, client, fileSync: new FileSync(manager) };
+  return { rootDir, client, fileSync: new FileSync(manager, maxTracked) };
+}
+
+function deferred<T>(): { promise: Promise<T>; resolve: (value: T) => void } {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((resolvePromise) => { resolve = resolvePromise; });
+  return { promise, resolve };
 }
 
 function createProtocolClient(): {
@@ -139,6 +148,84 @@ test("a synthetic-dot-active URI does not emit didSave during the deferred write
   await Promise.resolve();
 
   assert.deepEqual(client.notifications, []);
+});
+
+test("a read completing after diagnostics cannot overwrite the live open or exceed the LRU bound", { timeout: 1000 }, async (t) => {
+  const { rootDir, client, fileSync } = createFileSync(t, 1);
+  const otherPath = join(rootDir, "other.py");
+  const otherUri = pathToFileURL(otherPath).href;
+  writeFileSync(otherPath, "other = 1\n");
+  await fileSync.handleFileRead(otherPath);
+  const filePath = join(rootDir, "read-then-diagnostics.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "live = 'diagnostics'\n");
+  client.notifications.length = 0;
+
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<string>();
+  const originalReadFile = fsPromises.readFile;
+  let firstRead = true;
+  t.mock.method(fsPromises, "readFile", ((path: string, encoding: string) => {
+    if (firstRead) {
+      firstRead = false;
+      readStarted.resolve();
+      return releaseRead.promise;
+    }
+    return (originalReadFile as any)(path, encoding);
+  }) as typeof fsPromises.readFile);
+  t.after(() => releaseRead.resolve("stale = 'read'\n"));
+
+  const readOperation = fileSync.handleFileRead(filePath);
+  await readStarted.promise;
+  await fileSync.ensureOpenForDiagnostics(filePath);
+  releaseRead.resolve("stale = 'read'\n");
+  await readOperation;
+
+  assert.deepEqual(client.notifications.filter((n) => n.method === "didOpen"), [
+    { method: "didOpen", uri, languageId: "python", version: 1, text: "live = 'diagnostics'\n" },
+  ]);
+  assert.equal(client.notifications.filter((n) => n.method === "didClose" && n.uri === otherUri).length, 1);
+  assert.equal(fileSync.trackedCount, 1);
+  assert.equal(fileSync.getTrackedVersion(uri), 1);
+});
+
+test("diagnostics completing after a read cannot duplicate the open or exceed the LRU bound", { timeout: 1000 }, async (t) => {
+  const { rootDir, client, fileSync } = createFileSync(t, 1);
+  const otherPath = join(rootDir, "other.py");
+  const otherUri = pathToFileURL(otherPath).href;
+  writeFileSync(otherPath, "other = 1\n");
+  await fileSync.handleFileRead(otherPath);
+  const filePath = join(rootDir, "diagnostics-then-read.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "live = 'read'\n");
+  client.notifications.length = 0;
+
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<string>();
+  const originalReadFile = fsPromises.readFile;
+  let firstRead = true;
+  t.mock.method(fsPromises, "readFile", ((path: string, encoding: string) => {
+    if (firstRead) {
+      firstRead = false;
+      readStarted.resolve();
+      return releaseRead.promise;
+    }
+    return (originalReadFile as any)(path, encoding);
+  }) as typeof fsPromises.readFile);
+  t.after(() => releaseRead.resolve("stale = 'diagnostics'\n"));
+
+  const diagnosticsOperation = fileSync.ensureOpenForDiagnostics(filePath);
+  await readStarted.promise;
+  await fileSync.handleFileRead(filePath);
+  releaseRead.resolve("stale = 'diagnostics'\n");
+  await diagnosticsOperation;
+
+  assert.deepEqual(client.notifications.filter((n) => n.method === "didOpen"), [
+    { method: "didOpen", uri, languageId: "python", version: 1, text: "live = 'read'\n" },
+  ]);
+  assert.equal(client.notifications.filter((n) => n.method === "didClose" && n.uri === otherUri).length, 1);
+  assert.equal(fileSync.trackedCount, 1);
+  assert.equal(fileSync.getTrackedVersion(uri), 1);
 });
 
 test("a missing file preserves the no-throw behavior", async (t) => {

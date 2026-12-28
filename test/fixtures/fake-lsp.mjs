@@ -6,12 +6,16 @@ const documents = new Map();
 const diagnosticsMode = process.env.FAKE_LSP_DIAGNOSTICS ?? "none";
 const configuredDelay = Number(process.env.FAKE_LSP_DIAGNOSTICS_DELAY_MS ?? 0);
 const diagnosticsDelayMs = Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : 0;
+const configuredOpenDelay = Number(process.env.FAKE_LSP_DIAGNOSTICS_OPEN_DELAY_MS ?? diagnosticsDelayMs);
+const openDiagnosticsDelayMs = Number.isFinite(configuredOpenDelay) ? Math.max(0, configuredOpenDelay) : diagnosticsDelayMs;
+const configuredChangeDelay = Number(process.env.FAKE_LSP_DIAGNOSTICS_CHANGE_DELAY_MS ?? diagnosticsDelayMs);
+const changeDiagnosticsDelayMs = Number.isFinite(configuredChangeDelay) ? Math.max(0, configuredChangeDelay) : diagnosticsDelayMs;
 const send = (msg) => {
   const body = Buffer.from(JSON.stringify({ jsonrpc: "2.0", ...msg }));
   process.stdout.write(`Content-Length: ${body.length}\r\n\r\n`);
   process.stdout.write(body);
 };
-const publishDiagnostics = (uri, text) => {
+const publishDiagnostics = (uri, text, delayMs) => {
   if (diagnosticsMode === "none") return;
   const diagnostics = diagnosticsMode === "content" && text.includes("ERROR")
     ? [{
@@ -23,21 +27,21 @@ const publishDiagnostics = (uri, text) => {
     : [];
   setTimeout(() => {
     send({ method: "textDocument/publishDiagnostics", params: { uri, diagnostics } });
-  }, diagnosticsDelayMs);
+  }, delayMs);
 };
 const handle = ({ id, method, params }) => {
   if (method === "exit") process.exit(0);
   if (method === "textDocument/didOpen") {
     const { uri, text } = params.textDocument;
     documents.set(uri, text);
-    publishDiagnostics(uri, text);
+    publishDiagnostics(uri, text, openDiagnosticsDelayMs);
     return;
   }
   if (method === "textDocument/didChange") {
     const uri = params.textDocument.uri;
     const text = params.contentChanges.at(-1)?.text ?? documents.get(uri) ?? "";
     documents.set(uri, text);
-    publishDiagnostics(uri, text);
+    publishDiagnostics(uri, text, changeDiagnosticsDelayMs);
     return;
   }
   if (method === "textDocument/didClose") {
