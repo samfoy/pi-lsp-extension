@@ -13,7 +13,8 @@ type RecordedNotification =
   | { method: "didOpen"; uri: string; languageId: string; version: number; text: string }
   | { method: "didChange"; uri: string; version: number; text: string }
   | { method: "didSave"; uri: string; text?: string }
-  | { method: "didClose"; uri: string };
+  | { method: "didClose"; uri: string }
+  | { method: "workspace/didChangeWatchedFiles"; uri: string; type: 1 | 2 };
 
 class RecordingClient {
   notifications: RecordedNotification[] = [];
@@ -32,6 +33,12 @@ class RecordingClient {
 
   didClose(uri: string): void {
     this.notifications.push({ method: "didClose", uri });
+  }
+
+  sendNotification(method: string, params: any): void {
+    if (method === "workspace/didChangeWatchedFiles") {
+      this.notifications.push({ method, uri: params.changes[0].uri, type: params.changes[0].type });
+    }
   }
 }
 
@@ -90,6 +97,7 @@ test("a tracked document sends didChange with an incremented version, then didSa
   assert.deepEqual(client.notifications, [
     { method: "didChange", uri, version: 2, text: "after = 2\n" },
     { method: "didSave", uri, text: "after = 2\n" },
+    { method: "workspace/didChangeWatchedFiles", uri, type: 2 },
   ]);
 });
 
@@ -104,6 +112,7 @@ test("an untracked document sends didOpen at version 1, then didSave", async (t)
   assert.deepEqual(client.notifications, [
     { method: "didOpen", uri, languageId: "python", version: 1, text: "value = 1\n" },
     { method: "didSave", uri, text: "value = 1\n" },
+    { method: "workspace/didChangeWatchedFiles", uri, type: 2 },
   ]);
 });
 
@@ -226,6 +235,26 @@ test("diagnostics completing after a read cannot duplicate the open or exceed th
   assert.equal(client.notifications.filter((n) => n.method === "didClose" && n.uri === otherUri).length, 1);
   assert.equal(fileSync.trackedCount, 1);
   assert.equal(fileSync.getTrackedVersion(uri), 1);
+});
+
+test("direct writes complete the final LRU touch and eviction", async (t) => {
+  const { rootDir, client, fileSync } = createFileSync(t, 1);
+  const firstPath = join(rootDir, "first.py");
+  const secondPath = join(rootDir, "second.py");
+  const firstUri = pathToFileURL(firstPath).href;
+  const secondUri = pathToFileURL(secondPath).href;
+  writeFileSync(firstPath, "first = 1\n");
+  writeFileSync(secondPath, "second = 2\n");
+
+  await fileSync.handleFileWrite(firstPath);
+  await fileSync.handleFileWrite(secondPath);
+
+  assert.equal(fileSync.trackedCount, 1);
+  assert.equal(fileSync.getTrackedVersion(firstUri), null);
+  assert.equal(fileSync.getTrackedVersion(secondUri), 1);
+  assert.equal(client.notifications.filter((notification) =>
+    notification.method === "didClose" && notification.uri === firstUri
+  ).length, 1);
 });
 
 test("a missing file preserves the no-throw behavior", async (t) => {

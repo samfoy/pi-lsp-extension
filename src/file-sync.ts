@@ -21,13 +21,15 @@ export type SyntheticDotChecker = (uri: string) => boolean;
 
 /** Max open documents tracked simultaneously. Oldest are closed via didClose. */
 const MAX_TRACKED_DOCUMENTS = 100;
-const DIAGNOSTICS_STARTUP_TIMEOUT_MS = 10_000;
-const DIAGNOSTICS_STARTUP_POLL_MS = 25;
+const CLIENT_STARTUP_TIMEOUT_MS = 10_000;
+const CLIENT_STARTUP_POLL_MS = 25;
 
 interface TrackedDocument {
   uri: string;
   languageId: string;
   version: number;
+  /** Identity of the client that received this document's didOpen. */
+  client: LspClient;
 }
 
 export class FileSync {
@@ -37,9 +39,17 @@ export class FileSync {
   private workspaceIndex: WorkspaceIndex | null = null;
   private isSyntheticDotActive: SyntheticDotChecker = () => false;
   private maxTracked: number;
+  private activeOperations = 0;
+  private operationsDrained: (() => void) | null = null;
+  private restartBarrier: Promise<void> | null = null;
 
   constructor(private manager: LspManager, maxTracked?: number) {
     this.maxTracked = maxTracked ?? MAX_TRACKED_DOCUMENTS;
+    // Initial, lazy, and automatic replacement clients use the same resync
+    // path as a manual restart. Test doubles may not expose this manager hook.
+    this.manager.setClientResyncHandler?.(async (languageId) => {
+      await this.handleServerRestart(languageId);
+    });
   }
 
   /** Set the synthetic dot checker to coordinate with the completions tool */
@@ -51,6 +61,65 @@ export class FileSync {
   setTreeSitter(treeSitter: TreeSitterManager, workspaceIndex?: WorkspaceIndex): void {
     this.treeSitter = treeSitter;
     this.workspaceIndex = workspaceIndex ?? null;
+  }
+
+  /**
+   * Normal opens may overlap each other, but restart resynchronization is
+   * exclusive. The barrier is installed synchronously before restart awaits
+   * active operations, so no new open can slip into its restoration window.
+   */
+  private async beginOperation(): Promise<() => void> {
+    while (this.restartBarrier) await this.restartBarrier;
+    this.activeOperations++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeOperations--;
+      if (this.activeOperations === 0 && this.operationsDrained) {
+        const drained = this.operationsDrained;
+        this.operationsDrained = null;
+        drained();
+      }
+    };
+  }
+
+  private async beginRestart(): Promise<() => void> {
+    while (this.restartBarrier) await this.restartBarrier;
+    let releaseBarrier!: () => void;
+    this.restartBarrier = new Promise<void>((resolve) => { releaseBarrier = resolve; });
+    if (this.activeOperations > 0) {
+      await new Promise<void>((resolve) => { this.operationsDrained = resolve; });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.restartBarrier = null;
+      releaseBarrier();
+    };
+  }
+
+  private isCurrentClient(languageId: string, client: LspClient): boolean {
+    return !client.disposed && this.manager.getRunningClient(languageId) === client;
+  }
+
+  /** Wait for a lazy start instead of dropping writes issued during startup. */
+  private async waitForClient(absPath: string, languageId: string): Promise<LspClient> {
+    let client = await this.manager.getClientForFile(absPath).catch(() => null);
+    const startupDeadline = Date.now() + CLIENT_STARTUP_TIMEOUT_MS;
+    while (!client) {
+      client = this.manager.getRunningClient(languageId);
+      if (client) break;
+      if (!this.manager.isServerStarting(languageId)) {
+        throw new Error(`LSP server for ${languageId} failed to initialize`);
+      }
+      if (Date.now() >= startupDeadline) {
+        throw new Error(`Timed out waiting for the ${languageId} LSP server to start`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, CLIENT_STARTUP_POLL_MS));
+    }
+    return client;
   }
 
   /**
@@ -72,12 +141,41 @@ export class FileSync {
       const [evictUri, evictDoc] = oldest.value;
       this.tracked.delete(evictUri);
 
-      // Send didClose to the appropriate LSP server
-      const client = this.manager.getRunningClient(evictDoc.languageId);
-      if (client) {
-        client.didClose(evictUri);
-      }
+      // Close on the client that actually received the matching didOpen.
+      evictDoc.client.didClose(evictUri);
     }
+  }
+
+  /**
+   * Open from disk only if the captured client is still current. A false
+   * result asks the caller to retry; concurrent opens on that client win.
+   */
+  private async openFromDisk(
+    client: LspClient,
+    absPath: string,
+    uri: string,
+    languageId: string,
+  ): Promise<boolean> {
+    const alreadyOpen = this.tracked.get(uri);
+    if (alreadyOpen?.client === client) {
+      this.touchAndEvict(uri);
+      return true;
+    }
+
+    const content = await fsPromises.readFile(absPath, "utf-8");
+    if (!this.isCurrentClient(languageId, client)) return false;
+
+    const concurrentlyOpened = this.tracked.get(uri);
+    if (concurrentlyOpened?.client === client) {
+      this.touchAndEvict(uri);
+      return true;
+    }
+
+    const doc: TrackedDocument = { uri, languageId, version: 1, client };
+    client.didOpen(uri, languageId, doc.version, content);
+    this.tracked.set(uri, doc);
+    this.touchAndEvict(uri);
+    return true;
   }
 
   /**
@@ -87,34 +185,30 @@ export class FileSync {
   async handleFileRead(filePath: string): Promise<void> {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
-
-    // Already tracked? Just touch it for LRU freshness.
-    if (this.tracked.has(uri)) {
-      this.touchAndEvict(uri);
-      return;
-    }
-
     const languageId = this.manager.getLanguageId(absPath);
     if (!languageId) return;
 
-    // Only sync if we have a client already running for this language (don't start one just for a read)
-    const client = this.manager.getRunningClient(languageId);
-    if (!client) return;
-
-    try {
-      const content = await fsPromises.readFile(absPath, "utf-8");
-      // Diagnostics may have opened the document while this read was pending.
-      // Preserve that live buffer instead of issuing a duplicate didOpen.
-      if (this.tracked.has(uri)) {
+    // Reads do not start a server. If a tracked entry belongs to an old client,
+    // leave it recoverable until a replacement client is available.
+    for (;;) {
+      const client = this.manager.getRunningClient(languageId);
+      if (!client) return;
+      const existing = this.tracked.get(uri);
+      if (existing?.client === client) {
         this.touchAndEvict(uri);
         return;
       }
-      const doc: TrackedDocument = { uri, languageId, version: 1 };
-      this.tracked.set(uri, doc);
-      client.didOpen(uri, languageId, doc.version, content);
-      this.touchAndEvict(uri);
-    } catch {
-      // File might not exist or be unreadable — ignore
+
+      const release = await this.beginOperation();
+      try {
+        if (!this.isCurrentClient(languageId, client)) continue;
+        if (await this.openFromDisk(client, absPath, uri, languageId)) return;
+      } catch {
+        // File might not exist or be unreadable — ignore
+        return;
+      } finally {
+        release();
+      }
     }
   }
 
@@ -126,88 +220,83 @@ export class FileSync {
   async ensureOpenForDiagnostics(filePath: string): Promise<void> {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
-
-    if (this.tracked.has(uri)) {
-      this.touchAndEvict(uri);
-      return;
-    }
-
     const languageId = this.manager.getLanguageId(absPath);
     if (!languageId) return;
     if (!this.manager.getConfiguredLanguages().includes(languageId)) return;
 
-    let client = await this.manager.getClientForFile(absPath).catch(() => null);
-    const startupDeadline = Date.now() + DIAGNOSTICS_STARTUP_TIMEOUT_MS;
-    while (!client) {
-      client = this.manager.getRunningClient(languageId);
-      if (client) break;
-      if (!this.manager.isServerStarting(languageId)) {
-        throw new Error(`LSP server for ${languageId} failed to initialize; diagnostics cannot open ${absPath}`);
-      }
-      if (Date.now() >= startupDeadline) {
-        throw new Error(`Timed out waiting for the ${languageId} LSP server to start; diagnostics cannot open ${absPath}`);
-      }
-      await new Promise((resolve) => setTimeout(resolve, DIAGNOSTICS_STARTUP_POLL_MS));
-    }
-
-    try {
-      const content = await fsPromises.readFile(absPath, "utf-8");
-      // Another diagnostics/read/write call may have opened the document while
-      // the client or file read was pending. Never replace that live buffer.
-      if (this.tracked.has(uri)) {
+    for (;;) {
+      const client = await this.waitForClient(absPath, languageId);
+      const existing = this.tracked.get(uri);
+      if (existing?.client === client) {
         this.touchAndEvict(uri);
         return;
       }
-      const doc: TrackedDocument = { uri, languageId, version: 1 };
-      this.tracked.set(uri, doc);
-      client.didOpen(uri, languageId, doc.version, content);
-      this.touchAndEvict(uri);
-    } catch {
-      // File might not exist or be unreadable — preserve existing no-throw behavior.
+
+      const release = await this.beginOperation();
+      try {
+        if (!this.isCurrentClient(languageId, client)) continue;
+        if (await this.openFromDisk(client, absPath, uri, languageId)) return;
+      } catch {
+        // File might not exist or be unreadable — preserve existing no-throw behavior.
+        return;
+      } finally {
+        release();
+      }
     }
   }
 
-  /**
-   * Strictly reopen one document after restart, leaving any concurrently
-   * installed live entry untouched and tracking only a successful didOpen.
-   */
+  /** Reopen one document while restart holds the exclusive operation barrier. */
   private async reopenAfterRestart(client: LspClient, doc: TrackedDocument): Promise<void> {
     const content = await fsPromises.readFile(fileURLToPath(doc.uri), "utf-8");
-    if (this.tracked.has(doc.uri)) {
+    if (!this.isCurrentClient(doc.languageId, client)) {
+      throw new Error(`LSP client for ${doc.languageId} was replaced during restart resynchronization`);
+    }
+    const existing = this.tracked.get(doc.uri);
+    if (existing?.client === client) {
       this.touchAndEvict(doc.uri);
       return;
     }
-    const reopened: TrackedDocument = { uri: doc.uri, languageId: doc.languageId, version: 1 };
+    const reopened: TrackedDocument = { uri: doc.uri, languageId: doc.languageId, version: 1, client };
     client.didOpen(doc.uri, doc.languageId, reopened.version, content);
     this.tracked.set(doc.uri, reopened);
     this.touchAndEvict(doc.uri);
   }
 
   /**
-   * Reopen this language's tracked documents on an already-restarted client.
-   * Other languages keep their live versions and LRU positions.
+   * Reopen this language's stale tracked documents on an already-restarted
+   * client. Entries already opened on that client and other languages remain.
    */
   async handleServerRestart(languageId: string): Promise<void> {
-    const client = this.manager.getRunningClient(languageId);
-    if (!client) {
-      throw new Error(`No running LSP client for ${languageId}; cannot resynchronize tracked documents`);
-    }
-
-    const documents = [...this.tracked.values()].filter((doc) => doc.languageId === languageId);
-    for (const doc of documents) {
-      this.tracked.delete(doc.uri);
-    }
-    for (let index = 0; index < documents.length; index++) {
-      try {
-        await this.reopenAfterRestart(client, documents[index]);
-      } catch (error) {
-        // Keep failed and unprocessed documents recoverable, but never replace
-        // an entry concurrently installed by diagnostics, read, or write sync.
-        for (const pending of documents.slice(index)) {
-          if (!this.tracked.has(pending.uri)) this.tracked.set(pending.uri, pending);
-        }
-        throw error;
+    const release = await this.beginRestart();
+    try {
+      const client = this.manager.getRunningClient(languageId);
+      if (!client) {
+        throw new Error(`No running LSP client for ${languageId}; cannot resynchronize tracked documents`);
       }
+
+      const documents = [...this.tracked.values()].filter((doc) =>
+        doc.languageId === languageId && doc.client !== client
+      );
+      for (const doc of documents) this.tracked.delete(doc.uri);
+
+      for (let index = 0; index < documents.length; index++) {
+        try {
+          await this.reopenAfterRestart(client, documents[index]);
+        } catch (error) {
+          // Out-of-band deletion is the documented bash-rm recovery case:
+          // forget only that URI and keep reopening all surviving documents.
+          if ((error as NodeJS.ErrnoException)?.code === "ENOENT") continue;
+
+          // Every other failure remains fail-closed and recoverable. Restart is
+          // exclusive, so restoration cannot evict or exceed concurrent opens.
+          for (const pending of documents.slice(index)) {
+            if (!this.tracked.has(pending.uri)) this.tracked.set(pending.uri, pending);
+          }
+          throw error;
+        }
+      }
+    } finally {
+      release();
     }
   }
 
@@ -235,8 +324,6 @@ export class FileSync {
     // didChange to avoid version conflicts. The completions tool will revert
     // the document to the correct content when it's done.
     if (this.isSyntheticDotActive(uri)) {
-      // Schedule a retry after the synthetic dot window (200ms should be enough
-      // for the 100ms settle delay + completion request + revert)
       setTimeout(() => {
         // Re-check: if still active, skip — another retry would be needed
         if (!this.isSyntheticDotActive(uri)) {
@@ -246,39 +333,48 @@ export class FileSync {
       return;
     }
 
-    // Get client (start server lazily if configured)
-    const client = await this.manager.getClientForFile(absPath).catch(() => null);
-    if (!client) return;
+    for (;;) {
+      // Preserve no-throw tool behavior on startup and disk synchronization
+      // failures, but do not silently return during a pending initialization.
+      const client = await this.waitForClient(absPath, languageId).catch(() => null);
+      if (!client) return;
+      const release = await this.beginOperation();
+      try {
+        if (!this.isCurrentClient(languageId, client)) continue;
+        const content = await fsPromises.readFile(absPath, "utf-8");
+        if (!this.isCurrentClient(languageId, client)) continue;
+        const existing = this.tracked.get(uri);
 
-    try {
-      const content = await fsPromises.readFile(absPath, "utf-8");
-      const existing = this.tracked.get(uri);
-
-      if (existing) {
-        // Already open — send didChange with incremented version
-        existing.version++;
-        client.didChange(uri, existing.version, content);
-      } else {
-        // First time — send didOpen
-        const doc: TrackedDocument = { uri, languageId, version: 1 };
-        this.tracked.set(uri, doc);
-        client.didOpen(uri, languageId, doc.version, content);
+        if (existing?.client === client) {
+          const nextVersion = existing.version + 1;
+          client.didChange(uri, nextVersion, content);
+          existing.version = nextVersion;
+        } else {
+          const doc: TrackedDocument = { uri, languageId, version: 1, client };
+          client.didOpen(uri, languageId, doc.version, content);
+          this.tracked.set(uri, doc);
+        }
+        client.didSave(uri, content);
+        client.sendNotification("workspace/didChangeWatchedFiles", {
+          changes: [{ uri, type: fileChangeType }],
+        });
+        this.touchAndEvict(uri);
+        return;
+      } catch {
+        // File might not exist or be unreadable — ignore
+        return;
+      } finally {
+        release();
       }
-      client.didSave(uri, content);
-      client.sendNotification("workspace/didChangeWatchedFiles", {
-        changes: [{ uri, type: fileChangeType }],
-      });
-      this.touchAndEvict(uri);
-    } catch {
-      // File might not exist or be unreadable — ignore
     }
   }
 
-  /** Whether this exact path is currently open on the given language's client. */
+  /** Whether this exact path is open on the given language's current client. */
   isPathTrackedForLanguage(filePath: string, languageId: string): boolean {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
-    return this.tracked.get(uri)?.languageId === languageId;
+    const doc = this.tracked.get(uri);
+    return doc?.languageId === languageId && doc.client === this.manager.getRunningClient(languageId);
   }
 
   /**
@@ -298,9 +394,7 @@ export class FileSync {
    */
   setTrackedVersion(uri: string, version: number): void {
     const doc = this.tracked.get(uri);
-    if (doc) {
-      doc.version = version;
-    }
+    if (doc) doc.version = version;
   }
 
   /** Get the number of tracked documents */

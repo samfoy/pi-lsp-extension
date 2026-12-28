@@ -59,6 +59,10 @@ export class LspClient {
   private _diagnostics: Map<string, Diagnostic[]> = new Map();
   private _editGenerations: Map<string, number> = new Map();
   private _publishedGenerations: Map<string, number> = new Map();
+  /** Includes server-pushed files that this client has not opened. */
+  private _workspacePublishedUris: Set<string> = new Set();
+  /** Closed lifecycles reject late publishes; unknown URIs remain cacheable. */
+  private _closedUris: Set<string> = new Set();
   /** No-version publishes for these URIs cannot safely establish freshness. */
   private _uncertainPublishFreshness: Set<string> = new Set();
   private _initialized = false;
@@ -111,13 +115,21 @@ export class LspClient {
 
   /** Number of documents with a diagnostics publish since their latest open. */
   get publishedFileCount(): number {
-    return this._publishedGenerations.size;
+    return this._workspacePublishedUris.size;
   }
 
   private resetDiagnosticsTracking(uri: string): void {
     this._diagnostics.delete(uri);
     this._editGenerations.delete(uri);
     this._publishedGenerations.delete(uri);
+    this._workspacePublishedUris.delete(uri);
+  }
+
+  /** A disk save can invalidate diagnostics for any dependent open document. */
+  private invalidateOpenDiagnostics(): void {
+    for (const [uri, generation] of this._editGenerations) {
+      this._editGenerations.set(uri, generation + 1);
+    }
   }
 
   /** Start the LSP server and perform the initialize handshake */
@@ -140,11 +152,17 @@ export class LspClient {
       "textDocument/publishDiagnostics",
       (params: PublishDiagnosticsParams) => {
         const editGeneration = this._editGenerations.get(params.uri);
-        // A closed document has no current generation. Its late publish must
-        // not recreate readiness or be cached for a future open of the URI.
-        if (editGeneration === undefined) return;
+        if (editGeneration === undefined) {
+          // Unknown server pushes are useful workspace cache entries, but a
+          // known closed lifecycle must not be repopulated by a late publish.
+          if (this._closedUris.has(params.uri)) return;
+          this._diagnostics.set(params.uri, params.diagnostics);
+          this._workspacePublishedUris.add(params.uri);
+          return;
+        }
 
         this._diagnostics.set(params.uri, params.diagnostics);
+        this._workspacePublishedUris.add(params.uri);
         if (this._uncertainPublishFreshness.has(params.uri)) {
           // An older publication was in flight when this edit/lifecycle began.
           // Without a document version, neither this nor a later publication
@@ -411,6 +429,9 @@ export class LspClient {
 
   /** Send a notification to the LSP server */
   sendNotification(method: string, params: unknown): void {
+    if (method === "workspace/didChangeWatchedFiles") {
+      this.invalidateOpenDiagnostics();
+    }
     if (!this.connection || !this._initialized) return;
     this.connection.sendNotification(method, params);
   }
@@ -420,6 +441,7 @@ export class LspClient {
     if (this._editGenerations.has(uri)) {
       this._uncertainPublishFreshness.add(uri);
     }
+    this._closedUris.delete(uri);
     this.resetDiagnosticsTracking(uri);
     this._editGenerations.set(uri, 1);
     this.sendNotification("textDocument/didOpen", {
@@ -442,6 +464,7 @@ export class LspClient {
 
   /** Notify server that a document was saved to disk */
   didSave(uri: string, text?: string): void {
+    this.invalidateOpenDiagnostics();
     this.sendNotification("textDocument/didSave", {
       textDocument: { uri },
       ...(text !== undefined ? { text } : {}),
@@ -453,6 +476,7 @@ export class LspClient {
     // A no-version publication from the closed lifecycle may arrive after a
     // future reopen. Conservatively keep that lifecycle pending indefinitely.
     this._uncertainPublishFreshness.add(uri);
+    this._closedUris.add(uri);
     this.resetDiagnosticsTracking(uri);
     this.sendNotification("textDocument/didClose", {
       textDocument: { uri },

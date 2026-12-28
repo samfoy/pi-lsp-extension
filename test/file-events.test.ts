@@ -36,7 +36,10 @@ async function waitFor(condition: () => boolean, description: string): Promise<v
   }
 }
 
-async function createExtensionHarness(t: TestContext) {
+async function createExtensionHarness(
+  t: TestContext,
+  options: { waitForInitialization?: boolean; initializeDelayMs?: number } = {},
+) {
   const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-file-events-"));
   const logPath = join(rootDir, "fake-lsp-notifications.jsonl");
   writeFileSync(join(rootDir, ".pi-lsp.json"), JSON.stringify({
@@ -49,6 +52,9 @@ async function createExtensionHarness(t: TestContext) {
         env: {
           FAKE_LSP_DIAGNOSTICS: "none",
           FAKE_LSP_NOTIFICATION_LOG: logPath,
+          ...(options.initializeDelayMs !== undefined
+            ? { FAKE_LSP_INITIALIZE_DELAY_MS: String(options.initializeDelayMs) }
+            : {}),
         },
       },
     },
@@ -78,10 +84,12 @@ async function createExtensionHarness(t: TestContext) {
   });
 
   for (const handler of handlers.get("session_start") ?? []) await handler({}, ctx);
-  await waitFor(
-    () => readNotifications(logPath).some(({ method }) => method === "initialized"),
-    "fake LSP initialization",
-  );
+  if (options.waitForInitialization !== false) {
+    await waitFor(
+      () => readNotifications(logPath).some(({ method }) => method === "initialized"),
+      "fake LSP initialization",
+    );
+  }
 
   const emit = async (eventName: string, event: Record<string, unknown>) => {
     for (const handler of handlers.get(eventName) ?? []) await handler(event, ctx);
@@ -269,6 +277,27 @@ test("Pi write/edit events emit standard watched-file notifications", { timeout:
 
     assert.deepEqual(harness.notifications(), []);
   });
+});
+
+test("a write during delayed cold startup eventually emits exactly one open, save, and Created", { timeout: 10_000 }, async (t) => {
+  const harness = await createExtensionHarness(t, { waitForInitialization: false, initializeDelayMs: 100 });
+  const filePath = join(harness.rootDir, "cold-new-module.py");
+  const uri = pathToFileURL(filePath).href;
+  const text = "cold = true\n";
+  harness.clear();
+
+  await harness.toolCall("write-cold-new", filePath);
+  writeFileSync(filePath, text);
+  await harness.toolResult("write", "write-cold-new", { path: filePath, content: text });
+
+  await harness.notificationsAfterSave();
+  await sleep(150);
+  const documentNotifications = harness.notifications().filter(({ method }) =>
+    method === "textDocument/didOpen"
+    || method === "textDocument/didSave"
+    || method === "workspace/didChangeWatchedFiles"
+  );
+  assert.deepEqual(documentNotifications, expectedOpen(uri, text, 1));
 });
 
 test("FileSync reports tracked state by resolved path and language", async (t) => {

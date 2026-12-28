@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fsPromises from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { test, type TestContext } from "node:test";
 import lspExtension from "../src/index.js";
 import { FileSync } from "../src/file-sync.js";
-import type { LspClient } from "../src/lsp-client.js";
+import { LspClient } from "../src/lsp-client.js";
 import { LspManager, type ServerConfig } from "../src/lsp-manager.js";
 import { createDiagnosticsTool } from "../src/tools/diagnostics.js";
 
@@ -16,7 +18,8 @@ type RecordedNotification =
   | { method: "didOpen"; uri: string; languageId: string; version: number; text: string }
   | { method: "didChange"; uri: string; version: number; text: string }
   | { method: "didSave"; uri: string; text?: string }
-  | { method: "didClose"; uri: string };
+  | { method: "didClose"; uri: string }
+  | { method: "workspace/didChangeWatchedFiles"; uri: string; type: 1 | 2 };
 
 class RecordingClient {
   notifications: RecordedNotification[] = [];
@@ -35,6 +38,12 @@ class RecordingClient {
 
   didClose(uri: string): void {
     this.notifications.push({ method: "didClose", uri });
+  }
+
+  sendNotification(method: string, params: any): void {
+    if (method === "workspace/didChangeWatchedFiles") {
+      this.notifications.push({ method, uri: params.changes[0].uri, type: params.changes[0].type });
+    }
   }
 }
 
@@ -92,6 +101,34 @@ async function flushMicrotasks(): Promise<void> {
   await Promise.resolve();
   await Promise.resolve();
   await Promise.resolve();
+}
+
+function recordDocumentNotifications(t: TestContext) {
+  const events: { client: LspClient; method: string; uri: string; version?: number; text?: string }[] = [];
+  const originalOpen = LspClient.prototype.didOpen;
+  const originalChange = LspClient.prototype.didChange;
+  const originalSave = LspClient.prototype.didSave;
+  t.mock.method(LspClient.prototype, "didOpen", function (this: LspClient, uri: string, _languageId: string, version: number, text: string) {
+    events.push({ client: this, method: "didOpen", uri, version, text });
+    return originalOpen.call(this, uri, _languageId, version, text);
+  });
+  t.mock.method(LspClient.prototype, "didChange", function (this: LspClient, uri: string, version: number, text: string) {
+    events.push({ client: this, method: "didChange", uri, version, text });
+    return originalChange.call(this, uri, version, text);
+  });
+  t.mock.method(LspClient.prototype, "didSave", function (this: LspClient, uri: string, text?: string) {
+    events.push({ client: this, method: "didSave", uri, text });
+    return originalSave.call(this, uri, text);
+  });
+  return events;
+}
+
+async function waitFor(condition: () => boolean, description: string, timeoutMs = 5_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error(`Timed out waiting for ${description}`);
+    await sleep(10);
+  }
 }
 
 function stubRestartResynchronization(
@@ -223,7 +260,7 @@ test("restart opens five tracked files at version 1 without changes or duplicate
   assert.equal(fileSync.trackedCount, 5);
 });
 
-test("restart propagates a partial read failure and preserves failed and unprocessed documents", async (t) => {
+test("restart propagates a non-ENOENT partial read failure and preserves failed and unprocessed documents", async (t) => {
   const { rootDir, fileSync, setClient } = createFileSync(t);
   const oldPython = new RecordingClient();
   const newPython = new RecordingClient();
@@ -238,13 +275,19 @@ test("restart propagates a partial read failure and preserves failed and unproce
   fileSync.setTrackedVersion(uris[1], 5);
   fileSync.setTrackedVersion(uris[2], 6);
   oldPython.notifications.length = 0;
-  rmSync(paths[1]);
+  const originalReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, "readFile", ((path: string, encoding: string) => {
+    if (path === paths[1]) {
+      return Promise.reject(Object.assign(new Error("expected read failure"), { code: "EIO" }));
+    }
+    return (originalReadFile as any)(path, encoding);
+  }) as typeof fsPromises.readFile);
   setClient("python", newPython);
 
   await assert.rejects(
     fileSync.handleServerRestart("python"),
     (error: NodeJS.ErrnoException) => {
-      assert.equal(error.code, "ENOENT");
+      assert.equal(error.code, "EIO");
       return true;
     },
   );
@@ -255,6 +298,34 @@ test("restart propagates a partial read failure and preserves failed and unproce
   assert.equal(fileSync.getTrackedVersion(uris[2]), 6);
   assert.deepEqual(newPython.notifications, [
     { method: "didOpen", uri: uris[0], languageId: "python", version: 1, text: "value = 0\n" },
+  ]);
+  assert.deepEqual(oldPython.notifications, []);
+});
+
+test("restart forgets a deleted tracked file and reopens every survivor", async (t) => {
+  const { rootDir, fileSync, setClient } = createFileSync(t);
+  const oldPython = new RecordingClient();
+  const newPython = new RecordingClient();
+  setClient("python", oldPython);
+  const paths = Array.from({ length: 3 }, (_, index) => join(rootDir, `deleted-${index}.py`));
+  for (const [index, filePath] of paths.entries()) {
+    writeFileSync(filePath, `value = ${index}\n`);
+    await fileSync.handleFileRead(filePath);
+  }
+  const uris = paths.map((filePath) => pathToFileURL(filePath).href);
+  rmSync(paths[1]);
+  oldPython.notifications.length = 0;
+  setClient("python", newPython);
+
+  await fileSync.handleServerRestart("python");
+
+  assert.equal(fileSync.trackedCount, 2);
+  assert.equal(fileSync.getTrackedVersion(uris[0]), 1);
+  assert.equal(fileSync.getTrackedVersion(uris[1]), null);
+  assert.equal(fileSync.getTrackedVersion(uris[2]), 1);
+  assert.deepEqual(newPython.notifications, [
+    { method: "didOpen", uri: uris[0], languageId: "python", version: 1, text: "value = 0\n" },
+    { method: "didOpen", uri: uris[2], languageId: "python", version: 1, text: "value = 2\n" },
   ]);
   assert.deepEqual(oldPython.notifications, []);
 });
@@ -307,6 +378,129 @@ test("restart resynchronization without a fresh client rejects and preserves tra
   assert.deepEqual(oldPython.notifications, []);
 });
 
+test("a delayed read is retried on the replacement client instead of installing stale tracked state", async (t) => {
+  const { rootDir, fileSync, setClient } = createFileSync(t);
+  const oldPython = new RecordingClient();
+  const newPython = new RecordingClient();
+  setClient("python", oldPython);
+  const filePath = join(rootDir, "delayed-read.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "live = 'new client'\n");
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<string>();
+  const originalReadFile = fsPromises.readFile;
+  let firstRead = true;
+  t.mock.method(fsPromises, "readFile", ((path: string, encoding: string) => {
+    if (firstRead) {
+      firstRead = false;
+      readStarted.resolve();
+      return releaseRead.promise;
+    }
+    return (originalReadFile as any)(path, encoding);
+  }) as typeof fsPromises.readFile);
+  t.after(() => releaseRead.resolve("stale = 'old client'\n"));
+
+  const readOperation = fileSync.handleFileRead(filePath);
+  await readStarted.promise;
+  setClient("python", newPython);
+  const restartOperation = fileSync.handleServerRestart("python");
+  releaseRead.resolve("stale = 'old client'\n");
+  await Promise.all([readOperation, restartOperation]);
+
+  assert.deepEqual(oldPython.notifications, []);
+  assert.deepEqual(newPython.notifications, [
+    { method: "didOpen", uri, languageId: "python", version: 1, text: "live = 'new client'\n" },
+  ]);
+  assert.equal(fileSync.getTrackedVersion(uri), 1);
+  assert.equal(fileSync.trackedCount, 1);
+});
+
+test("a delayed write retries on the replacement client after restart resynchronization", async (t) => {
+  const { rootDir, fileSync, setClient } = createFileSync(t);
+  const oldPython = new RecordingClient();
+  const newPython = new RecordingClient();
+  setClient("python", oldPython);
+  const filePath = join(rootDir, "delayed-write.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "before = 1\n");
+  await fileSync.handleFileRead(filePath);
+  oldPython.notifications.length = 0;
+  writeFileSync(filePath, "after = 2\n");
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<string>();
+  const originalReadFile = fsPromises.readFile;
+  let firstRead = true;
+  t.mock.method(fsPromises, "readFile", ((path: string, encoding: string) => {
+    if (firstRead) {
+      firstRead = false;
+      readStarted.resolve();
+      return releaseRead.promise;
+    }
+    return (originalReadFile as any)(path, encoding);
+  }) as typeof fsPromises.readFile);
+  t.after(() => releaseRead.resolve("stale = 'old client'\n"));
+
+  const writeOperation = fileSync.handleFileWrite(filePath);
+  await readStarted.promise;
+  setClient("python", newPython);
+  const restartOperation = fileSync.handleServerRestart("python");
+  releaseRead.resolve("stale = 'old client'\n");
+  await Promise.all([writeOperation, restartOperation]);
+
+  assert.deepEqual(oldPython.notifications, []);
+  assert.deepEqual(newPython.notifications, [
+    { method: "didOpen", uri, languageId: "python", version: 1, text: "after = 2\n" },
+    { method: "didChange", uri, version: 2, text: "after = 2\n" },
+    { method: "didSave", uri, text: "after = 2\n" },
+    { method: "workspace/didChangeWatchedFiles", uri, type: 2 },
+  ]);
+  assert.equal(fileSync.getTrackedVersion(uri), 2);
+  assert.equal(fileSync.trackedCount, 1);
+});
+
+test("partial restart restoration stays within maxTracked with a concurrent open", async (t) => {
+  const { rootDir, fileSync, setClient } = createFileSync(t, 2);
+  const oldPython = new RecordingClient();
+  const newPython = new RecordingClient();
+  setClient("python", oldPython);
+  const paths = Array.from({ length: 2 }, (_, index) => join(rootDir, `bounded-restart-${index}.py`));
+  for (const [index, filePath] of paths.entries()) {
+    writeFileSync(filePath, `value = ${index}\n`);
+    await fileSync.handleFileRead(filePath);
+  }
+  const failedUri = pathToFileURL(paths[1]).href;
+  fileSync.setTrackedVersion(failedUri, 5);
+  const concurrentPath = join(rootDir, "concurrent-live.py");
+  const concurrentUri = pathToFileURL(concurrentPath).href;
+  writeFileSync(concurrentPath, "live = true\n");
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<void>();
+  const originalReadFile = fsPromises.readFile;
+  t.mock.method(fsPromises, "readFile", ((path: string, encoding: string) => {
+    if (path === paths[1]) {
+      readStarted.resolve();
+      return releaseRead.promise.then(() => Promise.reject(Object.assign(new Error("expected read failure"), { code: "EIO" })));
+    }
+    return (originalReadFile as any)(path, encoding);
+  }) as typeof fsPromises.readFile);
+  t.after(() => releaseRead.resolve());
+  setClient("python", newPython);
+
+  const restartOperation = fileSync.handleServerRestart("python");
+  await readStarted.promise;
+  const concurrentOpen = fileSync.handleFileRead(concurrentPath);
+  // On the defective path the concurrent open finishes while restart is
+  // blocked. With restart exclusion it resumes only after the failure restore.
+  await Promise.race([concurrentOpen, sleep(25)]);
+  releaseRead.resolve();
+  await assert.rejects(restartOperation, /expected read failure/);
+  await concurrentOpen;
+
+  assert.equal(fileSync.trackedCount, 2);
+  assert.equal(fileSync.getTrackedVersion(concurrentUri), 1, "the concurrent live entry was discarded");
+  assert.equal(fileSync.getTrackedVersion(failedUri), 5, "the failed restart entry was not preserved");
+});
+
 test("the first diagnostics query after restart uses fresh state from the new client", { timeout: 10_000 }, async (t) => {
   const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-restart-readiness-"));
   const server: ServerConfig = {
@@ -353,6 +547,164 @@ test("the first diagnostics query after restart uses fresh state from the new cl
   assert.equal(result.details.ready, true);
   assert.equal(newClient.hasFreshDiagnostics(uri), true);
   assert.equal(fileSync.getTrackedVersion(uri), 1);
+});
+
+test("automatic crash recovery reopens tracked documents on the replacement client", { timeout: 10_000 }, async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-crash-resync-"));
+  const server: ServerConfig = {
+    command: process.execPath,
+    args: [FAKE_LSP],
+    env: { FAKE_LSP_DIAGNOSTICS: "none" },
+  };
+  const manager = new LspManager(rootDir, { python: server });
+  const fileSync = new FileSync(manager);
+  const events = recordDocumentNotifications(t);
+  t.after(async () => {
+    await manager.shutdownAll();
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+  const filePath = join(rootDir, "crash.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "survives = true\n");
+  await fileSync.ensureOpenForDiagnostics(filePath);
+  const oldClient = manager.getRunningClient("python");
+  assert.ok(oldClient);
+  events.length = 0;
+
+  (oldClient as any)._initialized = false;
+  (oldClient as any).disposeConnection();
+  (oldClient as any).options.onUnexpectedExit?.(1);
+  t.after(() => {
+    (oldClient as any)._disposed = true;
+    (oldClient as any).process?.kill("SIGKILL");
+  });
+  await waitFor(() => {
+    const current = manager.getRunningClient("python");
+    return current !== null && current !== oldClient && events.some((event) =>
+      event.client === current && event.method === "didOpen" && event.uri === uri
+    );
+  }, "automatic replacement-client didOpen");
+
+  const newClient = manager.getRunningClient("python");
+  assert.ok(newClient);
+  assert.notEqual(newClient, oldClient);
+  assert.deepEqual(events.filter((event) => event.client === newClient).map(({ method, uri, version, text }) => ({ method, uri, version, text })), [
+    { method: "didOpen", uri, version: 1, text: "survives = true\n" },
+  ]);
+  assert.equal(fileSync.getTrackedVersion(uri), 1);
+});
+
+test("a failed manual restart followed by lazy startup resynchronizes before a write", { timeout: 10_000 }, async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-failed-restart-lazy-"));
+  const server: ServerConfig = {
+    command: process.execPath,
+    args: [FAKE_LSP],
+    env: { FAKE_LSP_DIAGNOSTICS: "none" },
+  };
+  const manager = new LspManager(rootDir, { python: server });
+  const fileSync = new FileSync(manager);
+  const events = recordDocumentNotifications(t);
+  t.after(async () => {
+    await manager.shutdownAll();
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+  const filePath = join(rootDir, "lazy.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "before = 1\n");
+  await fileSync.ensureOpenForDiagnostics(filePath);
+  const oldClient = manager.getRunningClient("python");
+  assert.ok(oldClient);
+  events.length = 0;
+  manager.setServerConfig("python", { command: "definitely-not-an-lsp-server", args: [] });
+  await assert.rejects(manager.restartServer("python"));
+  manager.setServerConfig("python", server);
+  writeFileSync(filePath, "after = 2\n");
+
+  let newClient: LspClient | null = null;
+  for (let attempt = 0; attempt < 100 && !newClient; attempt++) {
+    newClient = await manager.getClientForLanguage("python");
+    if (!newClient) await sleep(10);
+  }
+  assert.ok(newClient);
+  assert.notEqual(newClient, oldClient);
+  await fileSync.handleFileWrite(filePath);
+
+  const replacementEvents = events.filter((event) => event.client === newClient);
+  assert.equal(replacementEvents[0]?.method, "didOpen");
+  assert.equal(replacementEvents[0]?.uri, uri);
+  assert.equal(replacementEvents[0]?.version, 1);
+  assert.equal(replacementEvents[0]?.text, "after = 2\n");
+  assert.equal(replacementEvents[1]?.method, "didChange");
+  assert.equal(replacementEvents[1]?.version, 2);
+  assert.equal(replacementEvents[2]?.method, "didSave");
+  assert.equal(events.some((event) => event.client === oldClient), false);
+});
+
+test("a delayed write over a real restart waits for the registered replacement startup", { timeout: 10_000 }, async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-real-delayed-write-"));
+  const server: ServerConfig = {
+    command: process.execPath,
+    args: [FAKE_LSP],
+    env: { FAKE_LSP_DIAGNOSTICS: "none" },
+  };
+  const manager = new LspManager(rootDir, { python: server });
+  const fileSync = new FileSync(manager);
+  const events = recordDocumentNotifications(t);
+  const startedClients: LspClient[] = [];
+  const originalStart = LspClient.prototype.start;
+  t.mock.method(LspClient.prototype, "start", async function (this: LspClient) {
+    startedClients.push(this);
+    return originalStart.call(this);
+  });
+  t.after(async () => {
+    await manager.shutdownAll();
+    await Promise.all(startedClients.map((client) => client.shutdown().catch(() => {})));
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+  const filePath = join(rootDir, "real-delayed-write.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "before = 1\n");
+  await fileSync.ensureOpenForDiagnostics(filePath);
+  const oldClient = manager.getRunningClient("python");
+  assert.ok(oldClient);
+  events.length = 0;
+  writeFileSync(filePath, "after = 2\n");
+  const readStarted = deferred<void>();
+  const releaseRead = deferred<string>();
+  const originalReadFile = fsPromises.readFile;
+  let firstRead = true;
+  t.mock.method(fsPromises, "readFile", ((path: string, encoding: string) => {
+    if (firstRead) {
+      firstRead = false;
+      readStarted.resolve();
+      return releaseRead.promise;
+    }
+    return (originalReadFile as any)(path, encoding);
+  }) as typeof fsPromises.readFile);
+  t.after(() => releaseRead.resolve("stale = 'old client'\n"));
+
+  const writeOperation = fileSync.handleFileWrite(filePath);
+  await readStarted.promise;
+  const restartOperation = (async () => {
+    await manager.restartServer("python");
+    await fileSync.handleServerRestart("python");
+  })();
+  await flushMicrotasks();
+  releaseRead.resolve("stale = 'old client'\n");
+  await Promise.all([writeOperation, restartOperation]);
+  await sleep(50);
+
+  const currentClient = manager.getRunningClient("python");
+  assert.ok(currentClient);
+  assert.notEqual(currentClient, oldClient);
+  assert.equal(startedClients.length, 2, "the delayed write started an additional lazy client");
+  assert.equal(events.some((event) => event.client !== currentClient), false);
+  assert.deepEqual(events.map(({ method, uri: eventUri, version }) => ({ method, uri: eventUri, version })), [
+    { method: "didOpen", uri, version: 1 },
+    { method: "didChange", uri, version: 2 },
+    { method: "didSave", uri, version: undefined },
+  ]);
+  assert.equal(fileSync.getTrackedVersion(uri), 2);
 });
 
 test("/lsp-restart awaits manager restart then resynchronization before announcing ready", async (t) => {

@@ -64,6 +64,42 @@ function resultText(result: any): string {
   return result.content.map((item: any) => item.type === "text" ? item.text : "").join("\n");
 }
 
+function createProtocolDiagnosticsHarness() {
+  const rootDir = process.cwd();
+  const notifications = new Map<string, (params: any) => void>();
+  const client = new LspClient({
+    command: "unused",
+    args: [],
+    rootDir,
+    languageId: "python",
+  });
+  (client as any).connection = {
+    sendNotification() {},
+    onNotification(method: string, handler: (params: any) => void) { notifications.set(method, handler); },
+    onRequest() {},
+    onError() {},
+    onClose() {},
+  };
+  (client as any)._initialized = true;
+  (client as any).registerConnectionHandlers();
+  const manager = {
+    getClientForFile: async () => client,
+    getFileUri: (filePath: string) => pathToFileURL(resolve(rootDir, filePath)).href,
+    resolvePath: (filePath: string) => resolve(rootDir, filePath),
+  } as unknown as LspManager;
+  const tool: any = createDiagnosticsTool(manager, null, {
+    ensureOpenForDiagnostics: async () => {},
+    firstPublishTimeoutMs: 20,
+    freshPublishTimeoutMs: 20,
+    pollIntervalMs: 1,
+  });
+  return {
+    client,
+    tool,
+    publish: notifications.get("textDocument/publishDiagnostics")!,
+  };
+}
+
 test("LspClient tracks internal publish generations and resets them on close/reopen", () => {
   const notifications = new Map<string, (params: any) => void>();
   const client = new LspClient({
@@ -198,6 +234,48 @@ test("a pre-close publish cannot be attributed to a reopened document", () => {
   assert.equal(client.hasFreshDiagnostics(uri), false, "old lifecycle publish was relabeled after reopen");
 });
 
+test("a server push for a never-opened URI is cached for workspace use but not open readiness", () => {
+  const { client, publish } = createProtocolDiagnosticsHarness();
+  const uri = "file:///workspace/server-push.py";
+  const diagnostic = {
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    severity: 1,
+    message: "server pushed",
+  };
+
+  publish({ uri, diagnostics: [diagnostic] });
+
+  assert.deepEqual(client.getDiagnostics(uri), [diagnostic]);
+  assert.equal(client.getAllDiagnostics().get(uri)?.[0], diagnostic);
+  assert.equal(client.publishedFileCount, 1);
+  assert.equal(client.hasReceivedPublish(uri), false, "an unknown push must not prove open readiness");
+  assert.equal(client.hasFreshDiagnostics(uri), false);
+
+  client.didOpen(uri, "python", 1, "value = 1\n");
+  assert.deepEqual(client.getDiagnostics(uri), []);
+  assert.equal(client.publishedFileCount, 0);
+  assert.equal(client.hasReceivedPublish(uri), false);
+  assert.equal(client.hasFreshDiagnostics(uri), false);
+});
+
+test("a late publish after close stays out of the diagnostics cache", () => {
+  const { client, publish } = createProtocolDiagnosticsHarness();
+  const uri = "file:///workspace/closed-cache.py";
+  client.didOpen(uri, "python", 1, "value = 1\n");
+  client.didClose(uri);
+
+  publish({ uri, diagnostics: [{
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    severity: 1,
+    message: "late closed-lifecycle diagnostic",
+  }] });
+
+  assert.deepEqual(client.getDiagnostics(uri), []);
+  assert.equal(client.getAllDiagnostics().has(uri), false);
+  assert.equal(client.publishedFileCount, 0);
+  assert.equal(client.hasReceivedPublish(uri), false);
+});
+
 test("first diagnostics call opens a never-read dirty file and returns its real error", { timeout: 10_000 }, async (t) => {
   const { rootDir, fileSync, client, tool } = await createLspHarness(t, {
     FAKE_LSP_DIAGNOSTICS: "content",
@@ -289,7 +367,7 @@ test("an empty publish during the first-publish wait wakes diagnostics promptly"
   const { rootDir, tool } = await createLspHarness(t, {
     FAKE_LSP_DIAGNOSTICS: "empty",
     FAKE_LSP_DIAGNOSTICS_DELAY_MS: "75",
-  }, { firstPublishTimeoutMs: 1200 });
+  }, { firstPublishTimeoutMs: 1200, pollIntervalMs: undefined });
   const filePath = join(rootDir, "wake.py");
   writeFileSync(filePath, "value = 1\n");
 
@@ -297,7 +375,7 @@ test("an empty publish during the first-publish wait wakes diagnostics promptly"
   const result = await execute(tool, filePath);
   const elapsed = Date.now() - started;
 
-  assert.ok(elapsed < 750, `empty publish did not wake the wait promptly: ${elapsed}ms`);
+  assert.ok(elapsed < 200, `empty publish did not wake within the 200ms bound using the 25ms default poll: ${elapsed}ms`);
   assert.match(resultText(result), /No diagnostics \(clean\)/);
   assert.equal(result.details.ready, true);
   assert.equal(result.details.pending, undefined);
@@ -392,6 +470,69 @@ test("an in-flight pre-edit empty publish leaves post-edit diagnostics pending i
   assert.equal(result.details.freshness_pending, true);
   assert.match(text, /not (?:a )?clean|stale/i);
   assert.doesNotMatch(text, /No diagnostics \(clean\)/);
+});
+
+test("an immediate dependent query after another file save cannot reuse stale empty diagnostics", async () => {
+  const { client, tool, publish } = createProtocolDiagnosticsHarness();
+  const dependencyPath = "dependency-a.py";
+  const dependentPath = "dependent-b.py";
+  const dependencyUri = pathToFileURL(resolve(process.cwd(), dependencyPath)).href;
+  const dependentUri = pathToFileURL(resolve(process.cwd(), dependentPath)).href;
+  client.didOpen(dependencyUri, "python", 1, "before = 1\n");
+  client.didOpen(dependentUri, "python", 1, "from dependency_a import before\n");
+  publish({ uri: dependencyUri, diagnostics: [] });
+  publish({ uri: dependentUri, diagnostics: [] });
+  assert.equal(client.hasFreshDiagnostics(dependentUri), true);
+
+  client.didChange(dependencyUri, 2, "after = 'different'\n");
+  client.didSave(dependencyUri, "after = 'different'\n");
+  const immediate = await execute(tool, dependentPath);
+
+  assert.equal(immediate.details.ready, false);
+  assert.equal(immediate.details.freshness_pending, true);
+  assert.equal(immediate.isError, true);
+  assert.doesNotMatch(resultText(immediate), /No diagnostics \(clean\)/);
+
+  publish({ uri: dependentUri, diagnostics: [{
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    severity: 1,
+    message: "dependency is now incompatible",
+  }] });
+  const updated = await execute(tool, dependentPath);
+  assert.equal(updated.details.ready, true);
+  assert.match(resultText(updated), /dependency is now incompatible/);
+});
+
+test("an immediate dependent query after another file save cannot reuse stale non-empty diagnostics", async () => {
+  const { client, tool, publish } = createProtocolDiagnosticsHarness();
+  const dependencyPath = "dirty-dependency-a.py";
+  const dependentPath = "dirty-dependent-b.py";
+  const dependencyUri = pathToFileURL(resolve(process.cwd(), dependencyPath)).href;
+  const dependentUri = pathToFileURL(resolve(process.cwd(), dependentPath)).href;
+  client.didOpen(dependencyUri, "python", 1, "ERROR = 'old'\n");
+  client.didOpen(dependentUri, "python", 1, "import dependency\n");
+  publish({ uri: dependencyUri, diagnostics: [] });
+  publish({ uri: dependentUri, diagnostics: [{
+    range: { start: { line: 0, character: 0 }, end: { line: 0, character: 1 } },
+    severity: 1,
+    message: "old dependent error",
+  }] });
+  assert.equal(client.hasFreshDiagnostics(dependentUri), true);
+
+  client.didChange(dependencyUri, 2, "value = 1\n");
+  client.didSave(dependencyUri, "value = 1\n");
+  const immediate = await execute(tool, dependentPath);
+
+  assert.equal(immediate.details.ready, false);
+  assert.equal(immediate.details.freshness_pending, true);
+  assert.equal(immediate.isError, true);
+  assert.match(resultText(immediate), /old dependent error/);
+
+  publish({ uri: dependentUri, diagnostics: [] });
+  const updated = await execute(tool, dependentPath);
+  assert.equal(updated.details.ready, true);
+  assert.match(resultText(updated), /No diagnostics \(clean\)/);
+  assert.doesNotMatch(resultText(updated), /old dependent error/);
 });
 
 test("tree-sitter-only output is explicitly not type checking", async (t) => {

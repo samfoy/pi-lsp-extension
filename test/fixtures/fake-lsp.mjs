@@ -9,6 +9,8 @@ const documents = new Map();
 const diagnosticsMode = process.env.FAKE_LSP_DIAGNOSTICS ?? "none";
 const configuredDelay = Number(process.env.FAKE_LSP_DIAGNOSTICS_DELAY_MS ?? 0);
 const diagnosticsDelayMs = Number.isFinite(configuredDelay) ? Math.max(0, configuredDelay) : 0;
+const configuredInitializeDelay = Number(process.env.FAKE_LSP_INITIALIZE_DELAY_MS ?? 0);
+const initializeDelayMs = Number.isFinite(configuredInitializeDelay) ? Math.max(0, configuredInitializeDelay) : 0;
 const configuredOpenDelay = Number(process.env.FAKE_LSP_DIAGNOSTICS_OPEN_DELAY_MS ?? diagnosticsDelayMs);
 const openDiagnosticsDelayMs = Number.isFinite(configuredOpenDelay) ? Math.max(0, configuredOpenDelay) : diagnosticsDelayMs;
 const configuredChangeDelay = Number(process.env.FAKE_LSP_DIAGNOSTICS_CHANGE_DELAY_MS ?? diagnosticsDelayMs);
@@ -55,7 +57,11 @@ const handle = ({ id, method, params }) => {
     return;
   }
   if (id === undefined || !method) return;
-  if (method === "initialize") send({ id, result: { capabilities: { hoverProvider: true } } });
+  if (method === "initialize") {
+    const respond = () => send({ id, result: { capabilities: { hoverProvider: true } } });
+    if (initializeDelayMs > 0) setTimeout(respond, initializeDelayMs);
+    else respond();
+  }
   else if (method === "textDocument/hover") {
     const { line, character } = params.position;
     send({ id, result: { contents: { kind: "plaintext", value: `fake hover ${line}:${character}` } } });
