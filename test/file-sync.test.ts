@@ -1,0 +1,150 @@
+import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { test, type TestContext } from "node:test";
+import { FileSync } from "../src/file-sync.js";
+import { LspClient } from "../src/lsp-client.js";
+import type { LspManager } from "../src/lsp-manager.js";
+
+type RecordedNotification =
+  | { method: "didOpen"; uri: string; languageId: string; version: number; text: string }
+  | { method: "didChange"; uri: string; version: number; text: string }
+  | { method: "didSave"; uri: string; text?: string }
+  | { method: "didClose"; uri: string };
+
+class RecordingClient {
+  notifications: RecordedNotification[] = [];
+
+  didOpen(uri: string, languageId: string, version: number, text: string): void {
+    this.notifications.push({ method: "didOpen", uri, languageId, version, text });
+  }
+
+  didChange(uri: string, version: number, text: string): void {
+    this.notifications.push({ method: "didChange", uri, version, text });
+  }
+
+  didSave(uri: string, text?: string): void {
+    this.notifications.push({ method: "didSave", uri, text });
+  }
+
+  didClose(uri: string): void {
+    this.notifications.push({ method: "didClose", uri });
+  }
+}
+
+function createFileSync(t: TestContext): { rootDir: string; client: RecordingClient; fileSync: FileSync } {
+  const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-file-sync-"));
+  t.after(() => rmSync(rootDir, { recursive: true, force: true }));
+
+  const client = new RecordingClient();
+  const manager = {
+    resolvePath: (filePath: string) => resolve(rootDir, filePath),
+    getFileUri: (filePath: string) => pathToFileURL(filePath).href,
+    getLanguageId: (filePath: string) => filePath.endsWith(".py") ? "python" : undefined,
+    getRunningClient: () => client as unknown as LspClient,
+    getClientForFile: async () => client as unknown as LspClient,
+  } as unknown as LspManager;
+
+  return { rootDir, client, fileSync: new FileSync(manager) };
+}
+
+function createProtocolClient(): {
+  client: LspClient;
+  notifications: { method: string; params: unknown }[];
+} {
+  const notifications: { method: string; params: unknown }[] = [];
+  const client = new LspClient({
+    command: "unused",
+    args: [],
+    rootDir: process.cwd(),
+    languageId: "python",
+  });
+  (client as any).connection = {
+    sendNotification: (method: string, params: unknown) => notifications.push({ method, params }),
+  };
+  return { client, notifications };
+}
+
+test("a tracked document sends didChange with an incremented version, then didSave", async (t) => {
+  const { rootDir, client, fileSync } = createFileSync(t);
+  const filePath = join(rootDir, "tracked.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "before = 1\n");
+  await fileSync.handleFileRead(filePath);
+  client.notifications.length = 0;
+
+  writeFileSync(filePath, "after = 2\n");
+  await fileSync.handleFileWrite(filePath);
+
+  assert.deepEqual(client.notifications, [
+    { method: "didChange", uri, version: 2, text: "after = 2\n" },
+    { method: "didSave", uri, text: "after = 2\n" },
+  ]);
+});
+
+test("an untracked document sends didOpen at version 1, then didSave", async (t) => {
+  const { rootDir, client, fileSync } = createFileSync(t);
+  const filePath = join(rootDir, "untracked.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "value = 1\n");
+
+  await fileSync.handleFileWrite(filePath);
+
+  assert.deepEqual(client.notifications, [
+    { method: "didOpen", uri, languageId: "python", version: 1, text: "value = 1\n" },
+    { method: "didSave", uri, text: "value = 1\n" },
+  ]);
+});
+
+test("LspClient.didSave emits the LSP payload with and without text", () => {
+  const { client, notifications } = createProtocolClient();
+  (client as any)._initialized = true;
+  const uri = "file:///workspace/example.py";
+
+  client.didSave(uri);
+  client.didSave(uri, "saved = true\n");
+
+  assert.deepEqual(notifications, [
+    {
+      method: "textDocument/didSave",
+      params: { textDocument: { uri } },
+    },
+    {
+      method: "textDocument/didSave",
+      params: { textDocument: { uri }, text: "saved = true\n" },
+    },
+  ]);
+});
+
+test("LspClient.didSave is a no-op before initialization", () => {
+  const { client, notifications } = createProtocolClient();
+
+  client.didSave("file:///workspace/example.py");
+  client.didSave("file:///workspace/example.py", "saved = true\n");
+
+  assert.deepEqual(notifications, []);
+});
+
+test("a synthetic-dot-active URI does not emit didSave during the deferred write", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { rootDir, client, fileSync } = createFileSync(t);
+  const filePath = join(rootDir, "synthetic.py");
+  writeFileSync(filePath, "value = 1\n");
+  fileSync.setSyntheticDotChecker(() => true);
+
+  await fileSync.handleFileWrite(filePath);
+  t.mock.timers.tick(200);
+  await Promise.resolve();
+
+  assert.deepEqual(client.notifications, []);
+});
+
+test("a missing file preserves the no-throw behavior", async (t) => {
+  const { rootDir, client, fileSync } = createFileSync(t);
+
+  await assert.doesNotReject(fileSync.handleFileWrite(join(rootDir, "missing.py")));
+
+  assert.deepEqual(client.notifications, []);
+});

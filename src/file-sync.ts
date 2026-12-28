@@ -161,6 +161,7 @@ export class FileSync {
         this.tracked.set(uri, doc);
         client.didOpen(uri, languageId, doc.version, content);
       }
+      client.didSave(uri, content);
       this.touchAndEvict(uri);
     } catch {
       // File might not exist or be unreadable — ignore

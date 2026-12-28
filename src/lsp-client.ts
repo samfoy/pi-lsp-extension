@@ -389,6 +389,14 @@ export class LspClient {
     });
   }
 
+  /** Notify server that a document was saved to disk */
+  didSave(uri: string, text?: string): void {
+    this.sendNotification("textDocument/didSave", {
+      textDocument: { uri },
+      ...(text !== undefined ? { text } : {}),
+    });
+  }
+
   /** Notify server of a closed document */
   didClose(uri: string): void {
     this.sendNotification("textDocument/didClose", {
