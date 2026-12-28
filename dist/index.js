@@ -1089,6 +1089,7 @@ var LspManager = class _LspManager {
     this._callbacks.onServerCrash?.(languageId, true, attempts + 1);
     setTimeout(() => {
       if (this._shuttingDown) return;
+      if (this.getRunningClient(languageId) || this.isServerStarting(languageId)) return;
       const config = this.serverConfigs.get(languageId);
       if (!config) return;
       const startPromise = this.startServer(languageId, config);
