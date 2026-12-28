@@ -179,6 +179,9 @@ export default function lspExtension(pi: ExtensionAPI) {
     });
   };
 
+  const manualRestartLanguages = new Set<string>();
+  const writeExistenceByToolCallId = new Map<string, boolean>();
+
   const makeCallbacks = (): LspManagerCallbacks => ({
     onWorkspaceSetupStart: () => {
       setLspStatus("warning", "LSP: workspace setup...");
@@ -195,6 +198,7 @@ export default function lspExtension(pi: ExtensionAPI) {
       setLspStatus("warning", `LSP: starting ${languageId} (${command})...`);
     },
     onServerReady: (languageId: string) => {
+      if (manualRestartLanguages.has(languageId)) return;
       setLspStatus("accent", `LSP: ${languageId} ready`);
     },
     onServerError: (languageId: string, _error: string) => {
@@ -329,7 +333,9 @@ export default function lspExtension(pi: ExtensionAPI) {
   const treeSitterProxy = lazy(getTreeSitter);
   const workspaceIndexProxy = lazy(getWorkspaceIndex);
 
-  pi.registerTool(createDiagnosticsTool(managerProxy, treeSitterProxy));
+  pi.registerTool(createDiagnosticsTool(managerProxy, treeSitterProxy, {
+    ensureOpenForDiagnostics: (filePath) => getFileSync().ensureOpenForDiagnostics(filePath),
+  }));
   pi.registerTool(createHoverTool(managerProxy, treeSitterProxy));
   pi.registerTool(createDefinitionTool(managerProxy, treeSitterProxy, workspaceIndexProxy));
   pi.registerTool(createReferencesTool(managerProxy, treeSitterProxy));
@@ -351,9 +357,26 @@ export default function lspExtension(pi: ExtensionAPI) {
   }));
   pi.registerTool(createCodeActionsTool(managerProxy, treeSitterProxy));
 
+  // Capture write preconditions before the tool creates or overwrites the path.
+  pi.on("tool_call", (event) => {
+    if (event.toolName !== "write") return;
+    const path = (event.input as any)?.path;
+    if (!path) return;
+    writeExistenceByToolCallId.set(
+      event.toolCallId,
+      existsSync(getManager().resolvePath(path)),
+    );
+  });
+
   // File sync: track file reads/writes/edits
   // After writes/edits, append file-scoped error diagnostics to the tool result
   pi.on("tool_result", async (event) => {
+    const isWrite = isWriteToolResult(event);
+    const existedBeforeWrite = isWrite
+      ? writeExistenceByToolCallId.get(event.toolCallId)
+      : undefined;
+    if (isWrite) writeExistenceByToolCallId.delete(event.toolCallId);
+
     const sync = getFileSync();
 
     try {
@@ -362,9 +385,13 @@ export default function lspExtension(pi: ExtensionAPI) {
         if (path) await sync.handleFileRead(path);
       }
 
-      if (isWriteToolResult(event) && !event.isError) {
+      if (isWrite && !event.isError) {
         const path = (event.input as any)?.path;
-        if (path) await sync.handleFileWrite(path);
+        if (path) {
+          // Only an observed absent path is Created; existing and unknown paths
+          // conservatively use Changed, including existing-but-untracked files.
+          await sync.handleFileWrite(path, existedBeforeWrite === false ? 1 : 2);
+        }
       }
 
       if (isEditToolResult(event) && !event.isError) {
@@ -497,8 +524,10 @@ export default function lspExtension(pi: ExtensionAPI) {
       ctx.ui.setStatus("lsp", ctx.ui.theme.fg("warning", `LSP: restarting ${languageId}...`));
       ctx.ui.notify(`Restarting ${languageId} server (kills daemon if shared)...`, "info");
 
+      manualRestartLanguages.add(languageId);
       try {
         await manager.restartServer(languageId);
+        await getFileSync().handleServerRestart(languageId);
         const lombokJar = languageId === "java" ? manager.getLombokJar() : null;
         const lombokNote = lombokJar ? `\nLombok: ${lombokJar}` : "";
         ctx.ui.notify(`${languageId} server restarted successfully.${lombokNote}`, "info");
@@ -506,6 +535,8 @@ export default function lspExtension(pi: ExtensionAPI) {
       } catch (err: any) {
         ctx.ui.notify(`Failed to restart ${languageId}: ${err.message}`, "error");
         ctx.ui.setStatus("lsp", ctx.ui.theme.fg("error", `LSP: ${languageId} restart failed`));
+      } finally {
+        manualRestartLanguages.delete(languageId);
       }
     },
   });

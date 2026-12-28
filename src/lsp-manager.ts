@@ -106,6 +106,7 @@ export class LspManager {
   private serverConfigs: Map<string, ServerConfig>;
   private rootDir: string;
   private startingServers: Map<string, Promise<LspClient>> = new Map();
+  private restartingServers: Map<string, Promise<void>> = new Map();
   private _workspace: WorkspaceProvider;
   private _workspaceReady = false;
   private _workspaceReadying: Promise<boolean> | null = null;
@@ -115,6 +116,7 @@ export class LspManager {
   private _shuttingDown = false;
   private _restartAttempts: Map<string, number> = new Map();
   private _restartBackoff: Map<string, number> = new Map();
+  private clientResyncHandler: ((languageId: string, client: LspClient) => Promise<void>) | null = null;
 
   private static readonly MAX_RESTART_ATTEMPTS = 3;
   private static readonly INITIAL_BACKOFF_MS = 1000;
@@ -146,6 +148,11 @@ export class LspManager {
   /** Update or add a server configuration */
   setServerConfig(languageId: string, config: ServerConfig): void {
     this.serverConfigs.set(languageId, config);
+  }
+
+  /** Set the FileSync hook used for initial, lazy, and automatic client resync. */
+  setClientResyncHandler(handler: ((languageId: string, client: LspClient) => Promise<void>) | null): void {
+    this.clientResyncHandler = handler;
   }
 
   /** Set an explicit path to a Lombok jar for Java/jdtls support */
@@ -380,7 +387,7 @@ export class LspManager {
     const languageId = this.getLanguageId(filePath);
     if (!languageId) return `No LSP server configured for file type: ${filePath}`;
     const waitHint = this.getExpectedStartTime(languageId);
-    if (this.startingServers.has(languageId)) {
+    if (this.startingServers.has(languageId) || this.restartingServers.has(languageId)) {
       return `LSP server for ${languageId} is starting. ${waitHint} Retry shortly.`;
     }
     const existing = this.clients.get(languageId);
@@ -423,9 +430,9 @@ export class LspManager {
       return existing;
     }
 
-    // Already starting? Don't block — return null so tools can show "starting" message
+    // Already starting or restarting? Don't block or start a duplicate client.
     const starting = this.startingServers.get(languageId);
-    if (starting) return null;
+    if (starting || this.restartingServers.has(languageId)) return null;
 
     const config = this.serverConfigs.get(languageId);
     if (!config) return null;
@@ -448,7 +455,7 @@ export class LspManager {
    * Check if a server is currently starting up for a language.
    */
   isServerStarting(languageId: string): boolean {
-    return this.startingServers.has(languageId);
+    return this.startingServers.has(languageId) || this.restartingServers.has(languageId);
   }
 
   /**
@@ -461,7 +468,7 @@ export class LspManager {
       // Skip if already running or starting
       const existing = this.clients.get(languageId);
       if (existing && existing.initialized && !existing.disposed) continue;
-      if (this.startingServers.has(languageId)) continue;
+      if (this.startingServers.has(languageId) || this.restartingServers.has(languageId)) continue;
 
       const config = this.serverConfigs.get(languageId);
       if (!config) continue;
@@ -498,7 +505,7 @@ export class LspManager {
     }
   }
 
-  private async startServer(languageId: string, config: ServerConfig): Promise<LspClient> {
+  private async startServer(languageId: string, config: ServerConfig, resynchronize = true): Promise<LspClient> {
     // Ensure workspace provider is ready (one-time setup)
     await this.ensureWorkspace();
 
@@ -538,12 +545,7 @@ export class LspManager {
           onUnexpectedExit,
         });
         await client.start();
-        this.clients.set(languageId, client);
-        this.startingServers.delete(languageId);
-        this._callbacks.onServerReady?.(languageId);
-        this._restartAttempts.delete(languageId);
-        this._restartBackoff.delete(languageId);
-        this.triggerPostInit(languageId, client);
+        await this.activateClient(languageId, client, resynchronize);
         return client;
       } catch {
         // Daemon may be stale — fall through to spawn new one
@@ -587,12 +589,7 @@ export class LspManager {
               onUnexpectedExit,
             });
             await client.start();
-            this.clients.set(languageId, client);
-            this.startingServers.delete(languageId);
-            this._callbacks.onServerReady?.(languageId);
-            this._restartAttempts.delete(languageId);
-            this._restartBackoff.delete(languageId);
-            this.triggerPostInit(languageId, client);
+            await this.activateClient(languageId, client, resynchronize);
             return client;
           } catch (err: any) {
             lastErr = err;
@@ -627,12 +624,7 @@ export class LspManager {
 
     try {
       await client.start();
-      this.clients.set(languageId, client);
-      this.startingServers.delete(languageId);
-      this._callbacks.onServerReady?.(languageId);
-      this._restartAttempts.delete(languageId);
-      this._restartBackoff.delete(languageId);
-      this.triggerPostInit(languageId, client);
+      await this.activateClient(languageId, client, resynchronize);
       return client;
     } catch (err: any) {
       this.startingServers.delete(languageId);
@@ -640,6 +632,23 @@ export class LspManager {
       this._callbacks.onServerError?.(languageId, message);
       throw new Error(message);
     }
+  }
+
+  /** Install a client only after FileSync has restored stale tracked state. */
+  private async activateClient(languageId: string, client: LspClient, resynchronize: boolean): Promise<void> {
+    this.clients.set(languageId, client);
+    try {
+      if (resynchronize) await this.clientResyncHandler?.(languageId, client);
+    } catch (error) {
+      if (this.clients.get(languageId) === client) this.clients.delete(languageId);
+      await client.shutdown().catch(() => {});
+      throw error;
+    }
+    this.startingServers.delete(languageId);
+    this._callbacks.onServerReady?.(languageId);
+    this._restartAttempts.delete(languageId);
+    this._restartBackoff.delete(languageId);
+    this.triggerPostInit(languageId, client);
   }
 
   /**
@@ -773,6 +782,8 @@ export class LspManager {
 
     setTimeout(() => {
       if (this._shuttingDown) return;
+      // A lazy or manual replacement may have started during the backoff.
+      if (this.getRunningClient(languageId) || this.isServerStarting(languageId)) return;
       const config = this.serverConfigs.get(languageId);
       if (!config) return;
 
@@ -797,6 +808,7 @@ export class LspManager {
     await Promise.all(shutdowns);
     this.clients.clear();
     this.startingServers.clear();
+    this.restartingServers.clear();
   }
 
   /**
@@ -805,6 +817,18 @@ export class LspManager {
    * Returns once the new server is initialized, or throws on failure.
    */
   async restartServer(languageId: string): Promise<void> {
+    const restartPromise = this.performRestart(languageId);
+    this.restartingServers.set(languageId, restartPromise);
+    try {
+      await restartPromise;
+    } finally {
+      if (this.restartingServers.get(languageId) === restartPromise) {
+        this.restartingServers.delete(languageId);
+      }
+    }
+  }
+
+  private async performRestart(languageId: string): Promise<void> {
     // Shut down existing client
     const existing = this.clients.get(languageId);
     if (existing) {
@@ -826,7 +850,15 @@ export class LspManager {
     const config = this.serverConfigs.get(languageId);
     if (!config) throw new Error(`No server configured for ${languageId}`);
 
-    await this.startServer(languageId, config);
+    const startPromise = this.startServer(languageId, config, false);
+    this.startingServers.set(languageId, startPromise);
+    try {
+      await startPromise;
+    } finally {
+      if (this.startingServers.get(languageId) === startPromise) {
+        this.startingServers.delete(languageId);
+      }
+    }
   }
 
   /** Kill a running daemon for a language (if any) */
