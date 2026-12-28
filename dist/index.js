@@ -38,6 +38,10 @@ var LspClient = class {
   connection = null;
   _serverCapabilities = null;
   _diagnostics = /* @__PURE__ */ new Map();
+  _editGenerations = /* @__PURE__ */ new Map();
+  _publishedGenerations = /* @__PURE__ */ new Map();
+  /** No-version publishes for these URIs cannot safely establish freshness. */
+  _uncertainPublishFreshness = /* @__PURE__ */ new Set();
   _initialized = false;
   _disposed = false;
   /** True if connected to a daemon socket (server init handled by daemon) */
@@ -62,6 +66,24 @@ var LspClient = class {
   getAllDiagnostics() {
     return new Map(this._diagnostics);
   }
+  /** Whether this document has published diagnostics since it was opened. */
+  hasReceivedPublish(uri) {
+    return this._publishedGenerations.has(uri);
+  }
+  /** Whether the latest publish corresponds to the latest didOpen/didChange. */
+  hasFreshDiagnostics(uri) {
+    const published = this._publishedGenerations.get(uri);
+    return published !== void 0 && published === (this._editGenerations.get(uri) ?? 0);
+  }
+  /** Number of documents with a diagnostics publish since their latest open. */
+  get publishedFileCount() {
+    return this._publishedGenerations.size;
+  }
+  resetDiagnosticsTracking(uri) {
+    this._diagnostics.delete(uri);
+    this._editGenerations.delete(uri);
+    this._publishedGenerations.delete(uri);
+  }
   /** Start the LSP server and perform the initialize handshake */
   async start() {
     if (this._initialized || this._disposed) return;
@@ -77,7 +99,16 @@ var LspClient = class {
     this.connection.onNotification(
       "textDocument/publishDiagnostics",
       (params) => {
+        const editGeneration = this._editGenerations.get(params.uri);
+        if (editGeneration === void 0) return;
         this._diagnostics.set(params.uri, params.diagnostics);
+        if (this._uncertainPublishFreshness.has(params.uri)) {
+          if (!this._publishedGenerations.has(params.uri)) {
+            this._publishedGenerations.set(params.uri, editGeneration - 1);
+          }
+          return;
+        }
+        this._publishedGenerations.set(params.uri, editGeneration);
       }
     );
     this.connection.onRequest(
@@ -287,19 +318,38 @@ var LspClient = class {
   }
   /** Notify server of a newly opened document */
   didOpen(uri, languageId, version, text) {
+    if (this._editGenerations.has(uri)) {
+      this._uncertainPublishFreshness.add(uri);
+    }
+    this.resetDiagnosticsTracking(uri);
+    this._editGenerations.set(uri, 1);
     this.sendNotification("textDocument/didOpen", {
       textDocument: { uri, languageId, version, text }
     });
   }
   /** Notify server of a document change (full content sync) */
   didChange(uri, version, text) {
+    const previousGeneration = this._editGenerations.get(uri) ?? 0;
+    if (this._publishedGenerations.get(uri) !== previousGeneration) {
+      this._uncertainPublishFreshness.add(uri);
+    }
+    this._editGenerations.set(uri, previousGeneration + 1);
     this.sendNotification("textDocument/didChange", {
       textDocument: { uri, version },
       contentChanges: [{ text }]
     });
   }
+  /** Notify server that a document was saved to disk */
+  didSave(uri, text) {
+    this.sendNotification("textDocument/didSave", {
+      textDocument: { uri },
+      ...text !== void 0 ? { text } : {}
+    });
+  }
   /** Notify server of a closed document */
   didClose(uri) {
+    this._uncertainPublishFreshness.add(uri);
+    this.resetDiagnosticsTracking(uri);
     this.sendNotification("textDocument/didClose", {
       textDocument: { uri }
     });
@@ -1079,8 +1129,11 @@ var LspManager = class _LspManager {
 };
 
 // src/file-sync.ts
-import { readFile } from "node:fs/promises";
+import fsPromises from "node:fs/promises";
+import { fileURLToPath as fileURLToPath2 } from "node:url";
 var MAX_TRACKED_DOCUMENTS = 100;
+var DIAGNOSTICS_STARTUP_TIMEOUT_MS = 1e4;
+var DIAGNOSTICS_STARTUP_POLL_MS = 25;
 var FileSync = class {
   constructor(manager, maxTracked) {
     this.manager = manager;
@@ -1139,7 +1192,11 @@ var FileSync = class {
     const client = this.manager.getRunningClient(languageId);
     if (!client) return;
     try {
-      const content = await readFile(absPath, "utf-8");
+      const content = await fsPromises.readFile(absPath, "utf-8");
+      if (this.tracked.has(uri)) {
+        this.touchAndEvict(uri);
+        return;
+      }
       const doc = { uri, languageId, version: 1 };
       this.tracked.set(uri, doc);
       client.didOpen(uri, languageId, doc.version, content);
@@ -1148,10 +1205,90 @@ var FileSync = class {
     }
   }
   /**
+   * Ensure a document is open before requesting diagnostics. Unlike read-event
+   * synchronization, diagnostics may start the language server. An already-open
+   * document is left untouched so its live buffer is not overwritten from disk.
+   */
+  async ensureOpenForDiagnostics(filePath) {
+    const absPath = this.manager.resolvePath(filePath);
+    const uri = this.manager.getFileUri(absPath);
+    if (this.tracked.has(uri)) {
+      this.touchAndEvict(uri);
+      return;
+    }
+    const languageId = this.manager.getLanguageId(absPath);
+    if (!languageId) return;
+    if (!this.manager.getConfiguredLanguages().includes(languageId)) return;
+    let client = await this.manager.getClientForFile(absPath).catch(() => null);
+    const startupDeadline = Date.now() + DIAGNOSTICS_STARTUP_TIMEOUT_MS;
+    while (!client) {
+      client = this.manager.getRunningClient(languageId);
+      if (client) break;
+      if (!this.manager.isServerStarting(languageId)) {
+        throw new Error(`LSP server for ${languageId} failed to initialize; diagnostics cannot open ${absPath}`);
+      }
+      if (Date.now() >= startupDeadline) {
+        throw new Error(`Timed out waiting for the ${languageId} LSP server to start; diagnostics cannot open ${absPath}`);
+      }
+      await new Promise((resolve6) => setTimeout(resolve6, DIAGNOSTICS_STARTUP_POLL_MS));
+    }
+    try {
+      const content = await fsPromises.readFile(absPath, "utf-8");
+      if (this.tracked.has(uri)) {
+        this.touchAndEvict(uri);
+        return;
+      }
+      const doc = { uri, languageId, version: 1 };
+      this.tracked.set(uri, doc);
+      client.didOpen(uri, languageId, doc.version, content);
+      this.touchAndEvict(uri);
+    } catch {
+    }
+  }
+  /**
+   * Strictly reopen one document after restart, leaving any concurrently
+   * installed live entry untouched and tracking only a successful didOpen.
+   */
+  async reopenAfterRestart(client, doc) {
+    const content = await fsPromises.readFile(fileURLToPath2(doc.uri), "utf-8");
+    if (this.tracked.has(doc.uri)) {
+      this.touchAndEvict(doc.uri);
+      return;
+    }
+    const reopened = { uri: doc.uri, languageId: doc.languageId, version: 1 };
+    client.didOpen(doc.uri, doc.languageId, reopened.version, content);
+    this.tracked.set(doc.uri, reopened);
+    this.touchAndEvict(doc.uri);
+  }
+  /**
+   * Reopen this language's tracked documents on an already-restarted client.
+   * Other languages keep their live versions and LRU positions.
+   */
+  async handleServerRestart(languageId) {
+    const client = this.manager.getRunningClient(languageId);
+    if (!client) {
+      throw new Error(`No running LSP client for ${languageId}; cannot resynchronize tracked documents`);
+    }
+    const documents = [...this.tracked.values()].filter((doc) => doc.languageId === languageId);
+    for (const doc of documents) {
+      this.tracked.delete(doc.uri);
+    }
+    for (let index = 0; index < documents.length; index++) {
+      try {
+        await this.reopenAfterRestart(client, documents[index]);
+      } catch (error) {
+        for (const pending of documents.slice(index)) {
+          if (!this.tracked.has(pending.uri)) this.tracked.set(pending.uri, pending);
+        }
+        throw error;
+      }
+    }
+  }
+  /**
    * Handle a file being written/edited — sends didOpen or didChange.
    * Called from tool_result handler for `write` and `edit` tools.
    */
-  async handleFileWrite(filePath) {
+  async handleFileWrite(filePath, fileChangeType = 2) {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
     const languageId = this.manager.getLanguageId(absPath);
@@ -1166,7 +1303,7 @@ var FileSync = class {
     if (this.isSyntheticDotActive(uri)) {
       setTimeout(() => {
         if (!this.isSyntheticDotActive(uri)) {
-          this.handleFileWrite(filePath).catch(() => {
+          this.handleFileWrite(filePath, fileChangeType).catch(() => {
           });
         }
       }, 200);
@@ -1175,7 +1312,7 @@ var FileSync = class {
     const client = await this.manager.getClientForFile(absPath).catch(() => null);
     if (!client) return;
     try {
-      const content = await readFile(absPath, "utf-8");
+      const content = await fsPromises.readFile(absPath, "utf-8");
       const existing = this.tracked.get(uri);
       if (existing) {
         existing.version++;
@@ -1185,9 +1322,19 @@ var FileSync = class {
         this.tracked.set(uri, doc);
         client.didOpen(uri, languageId, doc.version, content);
       }
+      client.didSave(uri, content);
+      client.sendNotification("workspace/didChangeWatchedFiles", {
+        changes: [{ uri, type: fileChangeType }]
+      });
       this.touchAndEvict(uri);
     } catch {
     }
+  }
+  /** Whether this exact path is currently open on the given language's client. */
+  isPathTrackedForLanguage(filePath, languageId) {
+    const absPath = this.manager.resolvePath(filePath);
+    const uri = this.manager.getFileUri(absPath);
+    return this.tracked.get(uri)?.languageId === languageId;
   }
   /**
    * Get the current tracked version for a URI, or null if not tracked.
@@ -1374,7 +1521,7 @@ function djb2Hash(str, start, end) {
 
 // src/tree-sitter/workspace-index.ts
 import { resolve as resolve3 } from "node:path";
-import { readdir, stat, readFile as readFile2 } from "node:fs/promises";
+import { readdir, stat, readFile } from "node:fs/promises";
 
 // src/tree-sitter/symbol-extractor.ts
 var SymbolKind = {
@@ -1784,7 +1931,7 @@ var WorkspaceIndex = class {
     try {
       const stats = await stat(absPath);
       if (stats.size > MAX_FILE_SIZE) return;
-      const content = await readFile2(absPath, "utf-8");
+      const content = await readFile(absPath, "utf-8");
       const languageId = this.treeSitter.getLanguageId(absPath);
       if (!languageId) return;
       const tree = await this.treeSitter.parse(absPath, content);
@@ -1931,9 +2078,9 @@ function resolveProvider(filePath, manager, treeSitter) {
 }
 
 // src/tools/diagnostics.ts
-import { readFile as readFile3 } from "node:fs/promises";
+import { readFile as readFile2 } from "node:fs/promises";
 import { relative } from "node:path";
-import { fileURLToPath as fileURLToPath2 } from "node:url";
+import { fileURLToPath as fileURLToPath3 } from "node:url";
 function severityToString(severity) {
   switch (severity) {
     case DiagnosticSeverity.Error:
@@ -1959,7 +2106,26 @@ function formatDiagnostic(diag, filePath) {
 var DiagnosticsParams = Type.Object({
   path: Type.String({ description: 'File path to get diagnostics for. Pass "*" to get all workspace diagnostics from all running LSP servers.' })
 });
-function createDiagnosticsTool(manager, treeSitter) {
+var DEFAULT_FIRST_PUBLISH_TIMEOUT_MS = 3e3;
+var DEFAULT_FRESH_PUBLISH_TIMEOUT_MS = 1e3;
+var DEFAULT_POLL_INTERVAL_MS = 25;
+async function waitForDiagnostics(predicate, timeoutMs, pollIntervalMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (!predicate()) {
+    const remainingMs = deadline - Date.now();
+    if (remainingMs <= 0) return false;
+    await new Promise((resolve6) => setTimeout(resolve6, Math.min(pollIntervalMs, remainingMs)));
+  }
+  return true;
+}
+function diagnosticsReadinessError(text, details) {
+  return {
+    content: [{ type: "text", text }],
+    details,
+    isError: true
+  };
+}
+function createDiagnosticsTool(manager, treeSitter, options = {}) {
   return {
     name: "lsp_diagnostics",
     label: "LSP Diagnostics",
@@ -1967,7 +2133,8 @@ function createDiagnosticsTool(manager, treeSitter) {
     promptSnippet: 'Get compiler errors, warnings, and hints for a source file via LSP. Pass path="*" to get all workspace diagnostics.',
     promptGuidelines: [
       "After making code changes with edit or write, use lsp_diagnostics to check for compilation errors before moving on.",
-      'To review all workspace diagnostics at once, call lsp_diagnostics with path="*" \u2014 this returns all cached diagnostics from running LSP servers without needing to check files individually.'
+      'To review all workspace diagnostics at once, call lsp_diagnostics with path="*" \u2014 this returns all cached diagnostics from running LSP servers without needing to check files individually.',
+      "Pending, freshness-pending, and tree-sitter-only results are not confirmation that code is type-clean. Retry until the LSP returns a ready, fresh result."
     ],
     parameters: DiagnosticsParams,
     async execute(_toolCallId, params) {
@@ -1975,15 +2142,55 @@ function createDiagnosticsTool(manager, treeSitter) {
       if (filePath === "*" || filePath === "") {
         return executeWorkspaceDiagnostics(manager);
       }
+      if (options.ensureOpenForDiagnostics) {
+        try {
+          await options.ensureOpenForDiagnostics(filePath);
+        } catch (error) {
+          const reason = error instanceof Error ? error.message : String(error);
+          return diagnosticsReadinessError(
+            `Diagnostics could not open ${filePath}: ${reason}. This is not a clean result; retry after the LSP server starts successfully.`,
+            { count: 0, ready: false, pending: true }
+          );
+        }
+      }
       const client = await manager.getClientForFile(filePath).catch(() => null);
       if (client) {
         const uri = manager.getFileUri(filePath);
+        const pollIntervalMs = options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS;
+        if (!client.hasReceivedPublish(uri)) {
+          await waitForDiagnostics(
+            () => client.hasReceivedPublish(uri),
+            options.firstPublishTimeoutMs ?? DEFAULT_FIRST_PUBLISH_TIMEOUT_MS,
+            pollIntervalMs
+          );
+        }
+        if (client.hasReceivedPublish(uri) && !client.hasFreshDiagnostics(uri)) {
+          await waitForDiagnostics(
+            () => client.hasFreshDiagnostics(uri),
+            options.freshPublishTimeoutMs ?? DEFAULT_FRESH_PUBLISH_TIMEOUT_MS,
+            pollIntervalMs
+          );
+        }
+        const received = client.hasReceivedPublish(uri);
+        const fresh = received && client.hasFreshDiagnostics(uri);
         const diagnostics = client.getDiagnostics(uri);
-        if (diagnostics.length === 0) {
-          return { content: [{ type: "text", text: "No diagnostics (clean)." }], details: { count: 0 } };
+        const relPath = relative(manager.resolvePath("."), manager.resolvePath(filePath));
+        if (!received) {
+          return diagnosticsReadinessError(
+            `Diagnostics are still pending for ${relPath}: no publish arrived before the timeout. This is not a clean result; retry the diagnostic check.`,
+            { count: 0, ready: false, pending: true }
+          );
+        }
+        if (!fresh && diagnostics.length === 0) {
+          return diagnosticsReadinessError(
+            `Diagnostics for ${relPath} are stale after the latest edit. The cached empty result is not a clean result; retry until a fresh publish arrives.`,
+            { count: 0, ready: false, freshness_pending: true }
+          );
+        }
+        if (fresh && diagnostics.length === 0) {
+          return { content: [{ type: "text", text: "No diagnostics (clean)." }], details: { count: 0, ready: true } };
         }
         const sorted = [...diagnostics].sort((a, b) => (a.severity ?? 99) - (b.severity ?? 99));
-        const relPath = relative(manager.resolvePath("."), manager.resolvePath(filePath));
         const lines = sorted.map((d) => formatDiagnostic(d, relPath));
         const output = lines.join("\n");
         const errors = sorted.filter((d) => d.severity === DiagnosticSeverity.Error).length;
@@ -2003,9 +2210,26 @@ ${truncation.content}`;
 
 [Output truncated: showing ${truncation.outputLines} of ${truncation.totalLines} diagnostics]`;
         }
+        const details = {
+          count: sorted.length,
+          errors,
+          warnings,
+          ready: fresh,
+          ...!fresh ? { freshness_pending: true } : {}
+        };
+        if (!fresh) {
+          resultText = `Diagnostics may be stale: no publish for the latest edit arrived before the timeout. These cached diagnostics are not fresh.
+
+${resultText}`;
+          return {
+            content: [{ type: "text", text: resultText }],
+            details,
+            isError: true
+          };
+        }
         return {
           content: [{ type: "text", text: resultText }],
-          details: { count: sorted.length, errors, warnings }
+          details
         };
       }
       if (treeSitter) {
@@ -2013,12 +2237,12 @@ ${truncation.content}`;
         if (provider.type === "tree-sitter") {
           try {
             const absPath = manager.resolvePath(filePath);
-            const content = await readFile3(absPath, "utf-8");
+            const content = await readFile2(absPath, "utf-8");
             const tree = await treeSitter.parse(absPath, content);
             if (tree) {
               const syntaxErrors = getSyntaxErrors(tree);
               if (syntaxErrors.length === 0) {
-                return { content: [{ type: "text", text: "No syntax errors detected. [tree-sitter \u2014 syntax only, no type checking]" }], details: { count: 0 } };
+                return { content: [{ type: "text", text: "No syntax errors detected. [tree-sitter \u2014 syntax only, no type checking]" }], details: { count: 0, tree_sitter_only: true } };
               }
               const relPath = relative(manager.resolvePath("."), absPath);
               const lines = syntaxErrors.map(
@@ -2036,7 +2260,7 @@ ${truncation.content}`;
               }
               return {
                 content: [{ type: "text", text: resultText }],
-                details: { count: syntaxErrors.length, errors: syntaxErrors.length }
+                details: { count: syntaxErrors.length, errors: syntaxErrors.length, tree_sitter_only: true }
               };
             }
           } catch {
@@ -2060,10 +2284,22 @@ ${truncation.content}`;
     renderResult(result, { expanded, isPartial }, theme) {
       if (isPartial) return new Text(theme.fg("warning", "Checking..."), 0, 0);
       const details = result.details;
+      if (details?.pending) {
+        return new Text(theme.fg("warning", "\u2026 Diagnostics pending (not clean)"), 0, 0);
+      }
+      if (details?.freshness_pending && details.count === 0) {
+        return new Text(theme.fg("warning", "\u2026 Diagnostics not fresh (not clean)"), 0, 0);
+      }
+      if (details?.files_published === 0) {
+        return new Text(theme.fg("warning", "\u2026 No published diagnostics (workspace not checked)"), 0, 0);
+      }
+      if (details?.tree_sitter_only && details.count === 0) {
+        return new Text(theme.fg("warning", "\u2713 No syntax errors (tree-sitter only)"), 0, 0);
+      }
       if (!details || details.count === 0) {
         return new Text(theme.fg("success", "\u2713 No diagnostics"), 0, 0);
       }
-      let text = "";
+      let text = details.freshness_pending ? theme.fg("warning", "Stale diagnostics: ") : "";
       if (details.errors && details.errors > 0) text += theme.fg("error", `${details.errors} error(s)`);
       if (details.warnings && details.warnings > 0) {
         if (text) text += " ";
@@ -2090,20 +2326,22 @@ function executeWorkspaceDiagnostics(manager) {
   if (running.length === 0) {
     return {
       content: [{ type: "text", text: "No LSP servers are running. Use lsp_diagnostics with a file path to start a server and check that file." }],
-      details: { count: 0 }
+      details: { count: 0, files_published: 0 }
     };
   }
   const rootDir = manager.resolvePath(".");
   const allDiagnostics = [];
+  let filesPublished = 0;
   for (const status of running) {
     const client = manager.getRunningClient(status.languageId);
     if (!client) continue;
+    filesPublished += client.publishedFileCount;
     const diagMap = client.getAllDiagnostics();
     for (const [uri, diagnostics] of diagMap) {
       if (diagnostics.length === 0) continue;
       let absPath;
       try {
-        absPath = fileURLToPath2(uri);
+        absPath = fileURLToPath3(uri);
       } catch {
         absPath = uri;
       }
@@ -2115,9 +2353,10 @@ function executeWorkspaceDiagnostics(manager) {
   }
   if (allDiagnostics.length === 0) {
     const langs = running.map((s) => s.languageId).join(", ");
+    const text = filesPublished === 0 ? `No diagnostics published yet (0 files published) across ${running.length} running server(s) (${langs}). The workspace has not been checked; this is not a clean result.` : `No diagnostics reported for ${filesPublished} file(s) with published diagnostics across ${running.length} running server(s) (${langs}). This covers published files only, not the whole workspace.`;
     return {
-      content: [{ type: "text", text: `No diagnostics across ${running.length} running server(s) (${langs}).` }],
-      details: { count: 0 }
+      content: [{ type: "text", text }],
+      details: { count: 0, files_published: filesPublished }
     };
   }
   allDiagnostics.sort((a, b) => {
@@ -2148,7 +2387,7 @@ ${truncation.content}`;
   }
   return {
     content: [{ type: "text", text: resultText }],
-    details: { count: allDiagnostics.length, errors, warnings, files: fileCount }
+    details: { count: allDiagnostics.length, errors, warnings, files: fileCount, files_published: filesPublished }
   };
 }
 
@@ -2157,7 +2396,7 @@ import { Type as Type2 } from "typebox";
 import { Text as Text2 } from "@earendil-works/pi-tui";
 
 // src/shared/resolve-position.ts
-import { readFile as readFile4 } from "node:fs/promises";
+import { readFile as readFile3 } from "node:fs/promises";
 async function resolveSymbolPosition(filePath, query, manager, treeSitter) {
   const client = await manager.getClientForFile(filePath).catch(() => null);
   if (client) {
@@ -2177,7 +2416,7 @@ async function resolveSymbolPosition(filePath, query, manager, treeSitter) {
   if (treeSitter) {
     try {
       const absPath = manager.resolvePath(filePath);
-      const content = await readFile4(absPath, "utf-8");
+      const content = await readFile3(absPath, "utf-8");
       const languageId = getLanguageIdFromPath(filePath);
       if (languageId) {
         const tree = await treeSitter.parse(absPath, content);
@@ -2213,7 +2452,7 @@ async function getSymbolNames(filePath, manager, treeSitter) {
   if (treeSitter) {
     try {
       const absPath = manager.resolvePath(filePath);
-      const content = await readFile4(absPath, "utf-8");
+      const content = await readFile3(absPath, "utf-8");
       const languageId = getLanguageIdFromPath(filePath);
       if (languageId) {
         const tree = await treeSitter.parse(absPath, content);
@@ -2313,7 +2552,7 @@ function matchByPriority(candidates, query, source) {
 }
 
 // src/tools/hover.ts
-import { readFile as readFile5 } from "node:fs/promises";
+import { readFile as readFile4 } from "node:fs/promises";
 function formatHoverContent(hover) {
   const contents = hover.contents;
   if (typeof contents === "string") return contents;
@@ -2397,7 +2636,7 @@ ${hoverText}` : hoverText;
         if (provider.type === "tree-sitter") {
           try {
             const absPath = manager.resolvePath(filePath);
-            const content = await readFile5(absPath, "utf-8");
+            const content = await readFile4(absPath, "utf-8");
             const tree = await treeSitter.parse(absPath, content);
             if (tree) {
               const decl = getEnclosingDeclaration(tree, line - 1, character - 1);
@@ -2453,11 +2692,11 @@ import { Type as Type3 } from "typebox";
 import { Text as Text3 } from "@earendil-works/pi-tui";
 
 // src/shared/format.ts
-import { fileURLToPath as fileURLToPath3 } from "node:url";
+import { fileURLToPath as fileURLToPath4 } from "node:url";
 import { relative as relative2 } from "node:path";
 function formatLocation(loc, rootDir) {
   try {
-    const absPath = fileURLToPath3(loc.uri);
+    const absPath = fileURLToPath4(loc.uri);
     const relPath = relative2(rootDir, absPath);
     return `${relPath}:${loc.range.start.line + 1}:${loc.range.start.character + 1}`;
   } catch {
@@ -2466,7 +2705,7 @@ function formatLocation(loc, rootDir) {
 }
 function formatLocationLink(link, rootDir) {
   try {
-    const absPath = fileURLToPath3(link.targetUri);
+    const absPath = fileURLToPath4(link.targetUri);
     const relPath = relative2(rootDir, absPath);
     return `${relPath}:${link.targetSelectionRange.start.line + 1}:${link.targetSelectionRange.start.character + 1}`;
   } catch {
@@ -2475,7 +2714,7 @@ function formatLocationLink(link, rootDir) {
 }
 
 // src/tools/definition.ts
-import { readFile as readFile6 } from "node:fs/promises";
+import { readFile as readFile5 } from "node:fs/promises";
 import { relative as relative3 } from "node:path";
 var DefinitionParams = Type3.Object({
   path: Type3.String({ description: "File path" }),
@@ -2558,7 +2797,7 @@ ${text}`;
         if (provider.type === "tree-sitter") {
           try {
             const absPath = manager.resolvePath(filePath);
-            const content = await readFile6(absPath, "utf-8");
+            const content = await readFile5(absPath, "utf-8");
             const tree = await treeSitter.parse(absPath, content);
             if (tree) {
               const node = getNodeAtPosition(tree, line - 1, character - 1);
@@ -2729,8 +2968,8 @@ import { Type as Type5 } from "typebox";
 import { SymbolKind as SymbolKind2 } from "vscode-languageserver-protocol";
 import { truncateHead as truncateHead3, DEFAULT_MAX_LINES as DEFAULT_MAX_LINES3, DEFAULT_MAX_BYTES as DEFAULT_MAX_BYTES3 } from "@earendil-works/pi-coding-agent";
 import { Text as Text5 } from "@earendil-works/pi-tui";
-import { readFile as readFile7 } from "node:fs/promises";
-import { fileURLToPath as fileURLToPath4 } from "node:url";
+import { readFile as readFile6 } from "node:fs/promises";
+import { fileURLToPath as fileURLToPath5 } from "node:url";
 import { relative as relative4 } from "node:path";
 var SYMBOL_KIND_NAMES = {
   [SymbolKind2.File]: "file",
@@ -2776,7 +3015,7 @@ function formatSymbolInfo(sym, rootDir) {
   let location = "";
   if ("location" in sym && sym.location) {
     try {
-      const absPath = fileURLToPath4(sym.location.uri);
+      const absPath = fileURLToPath5(sym.location.uri);
       const relPath = relative4(rootDir, absPath);
       const loc = sym.location;
       const line = loc.range ? loc.range.start.line + 1 : "?";
@@ -2853,7 +3092,7 @@ ${truncation.content}`;
           if (provider.type === "tree-sitter") {
             try {
               const absPath = manager.resolvePath(filePath);
-              const content = await readFile7(absPath, "utf-8");
+              const content = await readFile6(absPath, "utf-8");
               const tree = await treeSitter.parse(absPath, content);
               if (tree) {
                 const symbols = extractSymbols(tree, provider.languageId);
@@ -2954,7 +3193,7 @@ ${truncation.content}`;
 import { Type as Type6 } from "typebox";
 import { truncateHead as truncateHead4, DEFAULT_MAX_LINES as DEFAULT_MAX_LINES4, DEFAULT_MAX_BYTES as DEFAULT_MAX_BYTES4 } from "@earendil-works/pi-coding-agent";
 import { Text as Text6 } from "@earendil-works/pi-tui";
-import { fileURLToPath as fileURLToPath5 } from "node:url";
+import { fileURLToPath as fileURLToPath6 } from "node:url";
 import { relative as relative5 } from "node:path";
 function formatWorkspaceEdit(edit, rootDir) {
   const lines = [];
@@ -2966,7 +3205,7 @@ function formatWorkspaceEdit(edit, rootDir) {
         fileCount++;
         let relPath;
         try {
-          relPath = relative5(rootDir, fileURLToPath5(change.textDocument.uri));
+          relPath = relative5(rootDir, fileURLToPath6(change.textDocument.uri));
         } catch {
           relPath = change.textDocument.uri;
         }
@@ -2985,7 +3224,7 @@ function formatWorkspaceEdit(edit, rootDir) {
     fileCount++;
     let relPath;
     try {
-      relPath = relative5(rootDir, fileURLToPath5(uri));
+      relPath = relative5(rootDir, fileURLToPath6(uri));
     } catch {
       relPath = uri;
     }
@@ -3103,7 +3342,7 @@ import { Type as Type7 } from "typebox";
 import { truncateHead as truncateHead5, DEFAULT_MAX_LINES as DEFAULT_MAX_LINES5, DEFAULT_MAX_BYTES as DEFAULT_MAX_BYTES5 } from "@earendil-works/pi-coding-agent";
 import { Text as Text7 } from "@earendil-works/pi-tui";
 import { resolve as resolve4, relative as relative6 } from "node:path";
-import { readdir as readdir2, readFile as readFile8 } from "node:fs/promises";
+import { readdir as readdir2, readFile as readFile7 } from "node:fs/promises";
 import { existsSync as existsSync2 } from "node:fs";
 var MANIFESTS = [
   "package.json",
@@ -3177,7 +3416,7 @@ function createCodeOverviewTool(rootDirOrGetter, treeSitter, workspaceIndex) {
         const symbolSections = [];
         for (const file of keyFiles.slice(0, 10)) {
           try {
-            const content = await readFile8(file, "utf-8");
+            const content = await readFile7(file, "utf-8");
             const languageId = treeSitter.getLanguageId(file);
             if (!languageId) continue;
             const tree = await treeSitter.parse(file, content);
@@ -3301,7 +3540,7 @@ async function findKeyFiles(dir) {
 // src/tools/completions.ts
 import { Type as Type8 } from "typebox";
 import { Text as Text8 } from "@earendil-works/pi-tui";
-import { readFile as readFile9 } from "node:fs/promises";
+import { readFile as readFile8 } from "node:fs/promises";
 var KIND_LABELS = {
   1: "text",
   2: "method",
@@ -3453,7 +3692,7 @@ function createCompletionsTool(manager, versionTracker, treeSitter) {
             try {
               syntheticDotLocks.add(uri);
               const absPath = manager.resolvePath(filePath);
-              const fileContent = await readFile9(absPath, "utf-8");
+              const fileContent = await readFile8(absPath, "utf-8");
               const triggerPos = shouldSyntheticTrigger(fileContent, position.line, position.character);
               if (triggerPos) {
                 originalContent = fileContent;
@@ -3806,7 +4045,7 @@ function hasErrors(node) {
 
 // src/tree-sitter/search-engine.ts
 import { resolve as resolve5 } from "node:path";
-import { readdir as readdir3, readFile as readFile10, stat as stat2 } from "node:fs/promises";
+import { readdir as readdir3, readFile as readFile9, stat as stat2 } from "node:fs/promises";
 async function searchFiles(pattern, rootDir, treeSitter, options = {}) {
   const searchRoot = options.path ? resolve5(rootDir, options.path) : rootDir;
   const maxResults = options.maxResults ?? 50;
@@ -3821,7 +4060,7 @@ async function searchFiles(pattern, rootDir, treeSitter, options = {}) {
   for (const file of files) {
     if (matches.length >= maxResults) break;
     try {
-      const content = await readFile10(file, "utf-8");
+      const content = await readFile9(file, "utf-8");
       const tree = await treeSitter.parseWithLanguage(file, content, pattern.languageId);
       if (!tree) continue;
       const fileMatches = findMatches(tree.rootNode, pattern.root);
@@ -4071,7 +4310,7 @@ import { truncateHead as truncateHead7, DEFAULT_MAX_LINES as DEFAULT_MAX_LINES7,
 import { relative as relative8 } from "node:path";
 
 // src/tree-sitter/rewrite-engine.ts
-import { readFile as readFile11, writeFile } from "node:fs/promises";
+import { readFile as readFile10, writeFile } from "node:fs/promises";
 var METAVAR_REF_RE = /\$\$\$([A-Z_][A-Z0-9_]*)|\$([A-Z_][A-Z0-9_]*)/g;
 function substituteCaptures(template, captures) {
   return template.replace(METAVAR_REF_RE, (match, variadicName, singleName) => {
@@ -4114,7 +4353,7 @@ async function applyRewrites(matches, replacementTemplate) {
   let filesModified = 0;
   for (const [file, fileMatches] of byFile) {
     const sorted = [...fileMatches].sort((a, b) => b.startIndex - a.startIndex);
-    let content = await readFile11(file, "utf-8");
+    let content = await readFile10(file, "utf-8");
     let modified = false;
     for (const m of sorted) {
       const raw = substituteCaptures(replacementTemplate, m.captures);
@@ -4258,7 +4497,7 @@ function createCodeRewriteTool(rootDirOrGetter, treeSitter, fileChangeCallback) 
 // src/tools/code-actions.ts
 import { Type as Type11 } from "typebox";
 import { Text as Text9 } from "@earendil-works/pi-tui";
-import { fileURLToPath as fileURLToPath6 } from "node:url";
+import { fileURLToPath as fileURLToPath7 } from "node:url";
 import { relative as relative9 } from "node:path";
 var CodeActionsParams = Type11.Object({
   path: Type11.String({ description: "File path" }),
@@ -4282,7 +4521,7 @@ function formatEditSummary(edit, rootDir) {
       if ("textDocument" in change && "edits" in change) {
         let relPath;
         try {
-          relPath = relative9(rootDir, fileURLToPath6(change.textDocument.uri));
+          relPath = relative9(rootDir, fileURLToPath7(change.textDocument.uri));
         } catch {
           relPath = change.textDocument.uri;
         }
@@ -4307,7 +4546,7 @@ function formatEditSummary(edit, rootDir) {
   for (const [uri, edits] of Object.entries(changes)) {
     let relPath;
     try {
-      relPath = relative9(rootDir, fileURLToPath6(uri));
+      relPath = relative9(rootDir, fileURLToPath7(uri));
     } catch {
       relPath = uri;
     }
@@ -4549,6 +4788,8 @@ function lspExtension(pi) {
       ctx.ui.setStatus("lsp", ctx.ui.theme.fg(color, text));
     });
   };
+  const manualRestartLanguages = /* @__PURE__ */ new Set();
+  const writeExistenceByToolCallId = /* @__PURE__ */ new Map();
   const makeCallbacks = () => ({
     onWorkspaceSetupStart: () => {
       setLspStatus("warning", "LSP: workspace setup...");
@@ -4565,6 +4806,7 @@ function lspExtension(pi) {
       setLspStatus("warning", `LSP: starting ${languageId} (${command})...`);
     },
     onServerReady: (languageId) => {
+      if (manualRestartLanguages.has(languageId)) return;
       setLspStatus("accent", `LSP: ${languageId} ready`);
     },
     onServerError: (languageId, _error) => {
@@ -4670,7 +4912,9 @@ function lspExtension(pi) {
   const managerProxy = lazy(getManager);
   const treeSitterProxy = lazy(getTreeSitter);
   const workspaceIndexProxy = lazy(getWorkspaceIndex);
-  pi.registerTool(createDiagnosticsTool(managerProxy, treeSitterProxy));
+  pi.registerTool(createDiagnosticsTool(managerProxy, treeSitterProxy, {
+    ensureOpenForDiagnostics: (filePath) => getFileSync().ensureOpenForDiagnostics(filePath)
+  }));
   pi.registerTool(createHoverTool(managerProxy, treeSitterProxy));
   pi.registerTool(createDefinitionTool(managerProxy, treeSitterProxy, workspaceIndexProxy));
   pi.registerTool(createReferencesTool(managerProxy, treeSitterProxy));
@@ -4692,16 +4936,30 @@ function lspExtension(pi) {
     }
   }));
   pi.registerTool(createCodeActionsTool(managerProxy, treeSitterProxy));
+  pi.on("tool_call", (event) => {
+    if (event.toolName !== "write") return;
+    const path = event.input?.path;
+    if (!path) return;
+    writeExistenceByToolCallId.set(
+      event.toolCallId,
+      existsSync3(getManager().resolvePath(path))
+    );
+  });
   pi.on("tool_result", async (event) => {
+    const isWrite = isWriteToolResult(event);
+    const existedBeforeWrite = isWrite ? writeExistenceByToolCallId.get(event.toolCallId) : void 0;
+    if (isWrite) writeExistenceByToolCallId.delete(event.toolCallId);
     const sync = getFileSync();
     try {
       if (isReadToolResult(event) && !event.isError) {
         const path = event.input?.path;
         if (path) await sync.handleFileRead(path);
       }
-      if (isWriteToolResult(event) && !event.isError) {
+      if (isWrite && !event.isError) {
         const path = event.input?.path;
-        if (path) await sync.handleFileWrite(path);
+        if (path) {
+          await sync.handleFileWrite(path, existedBeforeWrite === false ? 1 : 2);
+        }
       }
       if (isEditToolResult(event) && !event.isError) {
         const path = event.input?.path;
@@ -4810,8 +5068,10 @@ Example: /lsp-restart java`,
       }
       ctx.ui.setStatus("lsp", ctx.ui.theme.fg("warning", `LSP: restarting ${languageId}...`));
       ctx.ui.notify(`Restarting ${languageId} server (kills daemon if shared)...`, "info");
+      manualRestartLanguages.add(languageId);
       try {
         await manager.restartServer(languageId);
+        await getFileSync().handleServerRestart(languageId);
         const lombokJar = languageId === "java" ? manager.getLombokJar() : null;
         const lombokNote = lombokJar ? `
 Lombok: ${lombokJar}` : "";
@@ -4820,6 +5080,8 @@ Lombok: ${lombokJar}` : "";
       } catch (err) {
         ctx.ui.notify(`Failed to restart ${languageId}: ${err.message}`, "error");
         ctx.ui.setStatus("lsp", ctx.ui.theme.fg("error", `LSP: ${languageId} restart failed`));
+      } finally {
+        manualRestartLanguages.delete(languageId);
       }
     }
   });
