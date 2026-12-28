@@ -501,6 +501,7 @@ export default function lspExtension(pi: ExtensionAPI) {
 
       try {
         await manager.restartServer(languageId);
+        await getFileSync().handleServerRestart(languageId);
         const lombokJar = languageId === "java" ? manager.getLombokJar() : null;
         const lombokNote = lombokJar ? `\nLombok: ${lombokJar}` : "";
         ctx.ui.notify(`${languageId} server restarted successfully.${lombokNote}`, "info");

@@ -10,6 +10,7 @@
  */
 
 import fsPromises from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp-manager.js";
 import type { TreeSitterManager } from "./tree-sitter/parser-manager.js";
 import type { WorkspaceIndex } from "./tree-sitter/workspace-index.js";
@@ -162,6 +163,29 @@ export class FileSync {
       this.touchAndEvict(uri);
     } catch {
       // File might not exist or be unreadable — preserve existing no-throw behavior.
+    }
+  }
+
+  /**
+   * Reopen this language's tracked documents on an already-restarted client.
+   * Other languages keep their live versions and LRU positions.
+   */
+  async handleServerRestart(languageId: string): Promise<void> {
+    // A failed restart must not discard the only record of open documents.
+    if (!this.manager.getRunningClient(languageId)) return;
+
+    const documents = [...this.tracked.values()].filter((doc) => doc.languageId === languageId);
+    for (const doc of documents) {
+      this.tracked.delete(doc.uri);
+    }
+    for (const doc of documents) {
+      try {
+        // handleFileRead supplies the existing read/open race protection,
+        // version-1 didOpen, and LRU eviction behavior.
+        await this.handleFileRead(fileURLToPath(doc.uri));
+      } catch {
+        // Invalid file URIs or unreadable files cannot be reopened.
+      }
     }
   }
 
