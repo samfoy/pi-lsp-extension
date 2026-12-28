@@ -179,6 +179,8 @@ export default function lspExtension(pi: ExtensionAPI) {
     });
   };
 
+  const manualRestartLanguages = new Set<string>();
+
   const makeCallbacks = (): LspManagerCallbacks => ({
     onWorkspaceSetupStart: () => {
       setLspStatus("warning", "LSP: workspace setup...");
@@ -195,6 +197,7 @@ export default function lspExtension(pi: ExtensionAPI) {
       setLspStatus("warning", `LSP: starting ${languageId} (${command})...`);
     },
     onServerReady: (languageId: string) => {
+      if (manualRestartLanguages.has(languageId)) return;
       setLspStatus("accent", `LSP: ${languageId} ready`);
     },
     onServerError: (languageId: string, _error: string) => {
@@ -499,6 +502,7 @@ export default function lspExtension(pi: ExtensionAPI) {
       ctx.ui.setStatus("lsp", ctx.ui.theme.fg("warning", `LSP: restarting ${languageId}...`));
       ctx.ui.notify(`Restarting ${languageId} server (kills daemon if shared)...`, "info");
 
+      manualRestartLanguages.add(languageId);
       try {
         await manager.restartServer(languageId);
         await getFileSync().handleServerRestart(languageId);
@@ -509,6 +513,8 @@ export default function lspExtension(pi: ExtensionAPI) {
       } catch (err: any) {
         ctx.ui.notify(`Failed to restart ${languageId}: ${err.message}`, "error");
         ctx.ui.setStatus("lsp", ctx.ui.theme.fg("error", `LSP: ${languageId} restart failed`));
+      } finally {
+        manualRestartLanguages.delete(languageId);
       }
     },
   });

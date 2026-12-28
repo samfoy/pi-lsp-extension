@@ -38,6 +38,17 @@ class RecordingClient {
   }
 }
 
+class FailingOpenClient extends RecordingClient {
+  constructor(private readonly failingUri: string) {
+    super();
+  }
+
+  override didOpen(uri: string, languageId: string, version: number, text: string): void {
+    if (uri === this.failingUri) throw new Error("expected didOpen failure");
+    super.didOpen(uri, languageId, version, text);
+  }
+}
+
 function languageForPath(filePath: string): string | undefined {
   if (filePath.endsWith(".py")) return "python";
   if (filePath.endsWith(".ts")) return "typescript";
@@ -212,7 +223,72 @@ test("restart opens five tracked files at version 1 without changes or duplicate
   assert.equal(fileSync.trackedCount, 5);
 });
 
-test("restart resynchronization without a fresh client preserves tracked state", async (t) => {
+test("restart propagates a partial read failure and preserves failed and unprocessed documents", async (t) => {
+  const { rootDir, fileSync, setClient } = createFileSync(t);
+  const oldPython = new RecordingClient();
+  const newPython = new RecordingClient();
+  setClient("python", oldPython);
+  const paths = Array.from({ length: 3 }, (_, index) => join(rootDir, `partial-read-${index}.py`));
+  for (const [index, filePath] of paths.entries()) {
+    writeFileSync(filePath, `value = ${index}\n`);
+    await fileSync.handleFileRead(filePath);
+  }
+  const uris = paths.map((filePath) => pathToFileURL(filePath).href);
+  fileSync.setTrackedVersion(uris[0], 4);
+  fileSync.setTrackedVersion(uris[1], 5);
+  fileSync.setTrackedVersion(uris[2], 6);
+  oldPython.notifications.length = 0;
+  rmSync(paths[1]);
+  setClient("python", newPython);
+
+  await assert.rejects(
+    fileSync.handleServerRestart("python"),
+    (error: NodeJS.ErrnoException) => {
+      assert.equal(error.code, "ENOENT");
+      return true;
+    },
+  );
+
+  assert.equal(fileSync.trackedCount, 3);
+  assert.equal(fileSync.getTrackedVersion(uris[0]), 1);
+  assert.equal(fileSync.getTrackedVersion(uris[1]), 5);
+  assert.equal(fileSync.getTrackedVersion(uris[2]), 6);
+  assert.deepEqual(newPython.notifications, [
+    { method: "didOpen", uri: uris[0], languageId: "python", version: 1, text: "value = 0\n" },
+  ]);
+  assert.deepEqual(oldPython.notifications, []);
+});
+
+test("restart propagates a partial open failure and preserves failed and unprocessed documents", async (t) => {
+  const { rootDir, fileSync, setClient } = createFileSync(t);
+  const oldPython = new RecordingClient();
+  setClient("python", oldPython);
+  const paths = Array.from({ length: 3 }, (_, index) => join(rootDir, `partial-open-${index}.py`));
+  for (const [index, filePath] of paths.entries()) {
+    writeFileSync(filePath, `value = ${index}\n`);
+    await fileSync.handleFileRead(filePath);
+  }
+  const uris = paths.map((filePath) => pathToFileURL(filePath).href);
+  fileSync.setTrackedVersion(uris[0], 4);
+  fileSync.setTrackedVersion(uris[1], 5);
+  fileSync.setTrackedVersion(uris[2], 6);
+  oldPython.notifications.length = 0;
+  const newPython = new FailingOpenClient(uris[1]);
+  setClient("python", newPython);
+
+  await assert.rejects(fileSync.handleServerRestart("python"), /expected didOpen failure/);
+
+  assert.equal(fileSync.trackedCount, 3);
+  assert.equal(fileSync.getTrackedVersion(uris[0]), 1);
+  assert.equal(fileSync.getTrackedVersion(uris[1]), 5);
+  assert.equal(fileSync.getTrackedVersion(uris[2]), 6);
+  assert.deepEqual(newPython.notifications, [
+    { method: "didOpen", uri: uris[0], languageId: "python", version: 1, text: "value = 0\n" },
+  ]);
+  assert.deepEqual(oldPython.notifications, []);
+});
+
+test("restart resynchronization without a fresh client rejects and preserves tracked state", async (t) => {
   const { rootDir, clients, fileSync, setClient } = createFileSync(t);
   const oldPython = new RecordingClient();
   setClient("python", oldPython);
@@ -224,7 +300,7 @@ test("restart resynchronization without a fresh client preserves tracked state",
   oldPython.notifications.length = 0;
 
   clients.delete("python");
-  await fileSync.handleServerRestart("python");
+  await assert.rejects(fileSync.handleServerRestart("python"), /no running.*client/i);
 
   assert.equal(fileSync.trackedCount, 1);
   assert.equal(fileSync.getTrackedVersion(uri), 4);
@@ -315,6 +391,50 @@ test("/lsp-restart awaits manager restart then resynchronization before announci
   await command;
   assert.deepEqual(events, ["restart:start:python", "restart:end", "resync:start:python", "resync:end"]);
   assert.equal(harness.notifications.at(-1)?.message, "python server restarted successfully.");
+  assert.equal(harness.statuses.at(-1), "LSP: python ready");
+});
+
+test("/lsp-restart fails when manager restart leaves no fresh client", async (t) => {
+  t.mock.method(LspManager.prototype, "restartServer", async () => {});
+  t.mock.method(LspManager.prototype, "getRunningClient", () => null);
+  const harness = createCommandHarness(t);
+  await harness.initializeManager();
+
+  await harness.commands.get("lsp-restart")!.handler("python", harness.ctx);
+
+  assert.match(harness.notifications.at(-1)?.message ?? "", /Failed to restart python:.*no running.*client/i);
+  assert.equal(harness.notifications.some(({ message }) => message.includes("successfully")), false);
+  assert.equal(harness.statuses.at(-1), "LSP: python restart failed");
+});
+
+test("/lsp-restart defers the real manager-ready callback until resynchronization finishes", { timeout: 10_000 }, async (t) => {
+  const resyncGate = deferred<void>();
+  const resyncStarted = deferred<void>();
+  t.after(() => resyncGate.resolve());
+  stubRestartResynchronization(t, async () => {
+    resyncStarted.resolve();
+    await resyncGate.promise;
+  });
+  const harness = createCommandHarness(t);
+  await harness.initializeManager();
+  for (const handler of harness.handlers.get("tool_execution_end") ?? []) {
+    await handler({}, harness.ctx);
+  }
+  await harness.commands.get("lsp-config")!.handler(`python ${process.execPath} ${FAKE_LSP}`, harness.ctx);
+  harness.notifications.length = 0;
+  harness.statuses.length = 0;
+
+  const command = harness.commands.get("lsp-restart")!.handler("python", harness.ctx);
+  await resyncStarted.promise;
+  const readyBeforeResync = harness.statuses.includes("LSP: python ready");
+  const successBeforeResync = harness.notifications.some(({ message }) => message.includes("successfully"));
+  resyncGate.resolve();
+  await command;
+
+  assert.equal(readyBeforeResync, false, "real onServerReady published ready before resynchronization");
+  assert.equal(successBeforeResync, false);
+  assert.equal(harness.notifications.at(-1)?.message, "python server restarted successfully.");
+  assert.equal(harness.statuses.filter((status) => status === "LSP: python ready").length, 1);
   assert.equal(harness.statuses.at(-1), "LSP: python ready");
 });
 

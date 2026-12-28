@@ -12,6 +12,7 @@
 import fsPromises from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { LspManager } from "./lsp-manager.js";
+import type { LspClient } from "./lsp-client.js";
 import type { TreeSitterManager } from "./tree-sitter/parser-manager.js";
 import type { WorkspaceIndex } from "./tree-sitter/workspace-index.js";
 
@@ -167,24 +168,45 @@ export class FileSync {
   }
 
   /**
+   * Strictly reopen one document after restart, leaving any concurrently
+   * installed live entry untouched and tracking only a successful didOpen.
+   */
+  private async reopenAfterRestart(client: LspClient, doc: TrackedDocument): Promise<void> {
+    const content = await fsPromises.readFile(fileURLToPath(doc.uri), "utf-8");
+    if (this.tracked.has(doc.uri)) {
+      this.touchAndEvict(doc.uri);
+      return;
+    }
+    const reopened: TrackedDocument = { uri: doc.uri, languageId: doc.languageId, version: 1 };
+    client.didOpen(doc.uri, doc.languageId, reopened.version, content);
+    this.tracked.set(doc.uri, reopened);
+    this.touchAndEvict(doc.uri);
+  }
+
+  /**
    * Reopen this language's tracked documents on an already-restarted client.
    * Other languages keep their live versions and LRU positions.
    */
   async handleServerRestart(languageId: string): Promise<void> {
-    // A failed restart must not discard the only record of open documents.
-    if (!this.manager.getRunningClient(languageId)) return;
+    const client = this.manager.getRunningClient(languageId);
+    if (!client) {
+      throw new Error(`No running LSP client for ${languageId}; cannot resynchronize tracked documents`);
+    }
 
     const documents = [...this.tracked.values()].filter((doc) => doc.languageId === languageId);
     for (const doc of documents) {
       this.tracked.delete(doc.uri);
     }
-    for (const doc of documents) {
+    for (let index = 0; index < documents.length; index++) {
       try {
-        // handleFileRead supplies the existing read/open race protection,
-        // version-1 didOpen, and LRU eviction behavior.
-        await this.handleFileRead(fileURLToPath(doc.uri));
-      } catch {
-        // Invalid file URIs or unreadable files cannot be reopened.
+        await this.reopenAfterRestart(client, documents[index]);
+      } catch (error) {
+        // Keep failed and unprocessed documents recoverable, but never replace
+        // an entry concurrently installed by diagnostics, read, or write sync.
+        for (const pending of documents.slice(index)) {
+          if (!this.tracked.has(pending.uri)) this.tracked.set(pending.uri, pending);
+        }
+        throw error;
       }
     }
   }
