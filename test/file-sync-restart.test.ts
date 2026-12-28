@@ -594,6 +594,76 @@ test("automatic crash recovery reopens tracked documents on the replacement clie
   assert.equal(fileSync.getTrackedVersion(uri), 1);
 });
 
+test("a lazy write during crash backoff uses one replacement when the timer fires", { timeout: 10_000 }, async (t) => {
+  const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-crash-backoff-lazy-"));
+  const server: ServerConfig = {
+    command: process.execPath,
+    args: [FAKE_LSP],
+    env: { FAKE_LSP_DIAGNOSTICS: "none" },
+  };
+  const manager = new LspManager(rootDir, { python: server });
+  const fileSync = new FileSync(manager);
+  const events = recordDocumentNotifications(t);
+  const startedClients: LspClient[] = [];
+  const replacementStart = deferred<void>();
+  t.mock.method(LspClient.prototype, "start", async function (this: LspClient) {
+    startedClients.push(this);
+    if (startedClients.length === 2) await replacementStart.promise;
+    (this as any)._initialized = true;
+  });
+  t.after(async () => {
+    replacementStart.resolve();
+    t.mock.timers.reset();
+    await manager.shutdownAll();
+    await Promise.all(startedClients.map((client) => client.shutdown().catch(() => {})));
+    rmSync(rootDir, { recursive: true, force: true });
+  });
+  const filePath = join(rootDir, "crash-backoff.py");
+  const uri = pathToFileURL(filePath).href;
+  writeFileSync(filePath, "before = 1\n");
+  await fileSync.ensureOpenForDiagnostics(filePath);
+  const oldClient = manager.getRunningClient("python");
+  assert.ok(oldClient);
+  assert.equal(startedClients.length, 1);
+  writeFileSync(filePath, "after = 2\n");
+  events.length = 0;
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+
+  (oldClient as any)._initialized = false;
+  (oldClient as any).options.onUnexpectedExit?.(1);
+  const writeOperation = fileSync.handleFileWrite(filePath);
+  for (let attempt = 0; attempt < 10 && startedClients.length < 2; attempt++) await flushMicrotasks();
+  assert.equal(startedClients.length, 2, "the lazy write did not start its replacement");
+  const replacement = startedClients[1];
+
+  t.mock.timers.tick(1_000);
+  await flushMicrotasks();
+  assert.equal(startedClients.length, 2, "the automatic timer started a duplicate replacement");
+
+  replacementStart.resolve();
+  for (let attempt = 0; attempt < 10 && manager.getRunningClient("python") !== replacement; attempt++) {
+    await flushMicrotasks();
+  }
+  assert.equal(manager.getRunningClient("python"), replacement);
+  t.mock.timers.tick(25);
+  await writeOperation;
+
+  assert.equal(startedClients.length, 2);
+  assert.deepEqual(events.map(({ client, method, uri: eventUri, version, text }) => ({
+    client: client === oldClient ? "old" : client === replacement ? "replacement" : "duplicate",
+    method,
+    uri: eventUri,
+    version,
+    text,
+  })), [
+    { client: "replacement", method: "didOpen", uri, version: 1, text: "after = 2\n" },
+    { client: "replacement", method: "didChange", uri, version: 2, text: "after = 2\n" },
+    { client: "replacement", method: "didSave", uri, version: undefined, text: "after = 2\n" },
+  ]);
+  assert.equal(fileSync.getTrackedVersion(uri), 2);
+  assert.equal(fileSync.trackedCount, 1);
+});
+
 test("a failed manual restart followed by lazy startup resynchronizes before a write", { timeout: 10_000 }, async (t) => {
   const rootDir = mkdtempSync(join(tmpdir(), "pi-lsp-failed-restart-lazy-"));
   const server: ServerConfig = {

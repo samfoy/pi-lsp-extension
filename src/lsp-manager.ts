@@ -782,6 +782,8 @@ export class LspManager {
 
     setTimeout(() => {
       if (this._shuttingDown) return;
+      // A lazy or manual replacement may have started during the backoff.
+      if (this.getRunningClient(languageId) || this.isServerStarting(languageId)) return;
       const config = this.serverConfigs.get(languageId);
       if (!config) return;
 
