@@ -180,6 +180,7 @@ export default function lspExtension(pi: ExtensionAPI) {
   };
 
   const manualRestartLanguages = new Set<string>();
+  const writeExistenceByToolCallId = new Map<string, boolean>();
 
   const makeCallbacks = (): LspManagerCallbacks => ({
     onWorkspaceSetupStart: () => {
@@ -356,9 +357,26 @@ export default function lspExtension(pi: ExtensionAPI) {
   }));
   pi.registerTool(createCodeActionsTool(managerProxy, treeSitterProxy));
 
+  // Capture write preconditions before the tool creates or overwrites the path.
+  pi.on("tool_call", (event) => {
+    if (event.toolName !== "write") return;
+    const path = (event.input as any)?.path;
+    if (!path) return;
+    writeExistenceByToolCallId.set(
+      event.toolCallId,
+      existsSync(getManager().resolvePath(path)),
+    );
+  });
+
   // File sync: track file reads/writes/edits
   // After writes/edits, append file-scoped error diagnostics to the tool result
   pi.on("tool_result", async (event) => {
+    const isWrite = isWriteToolResult(event);
+    const existedBeforeWrite = isWrite
+      ? writeExistenceByToolCallId.get(event.toolCallId)
+      : undefined;
+    if (isWrite) writeExistenceByToolCallId.delete(event.toolCallId);
+
     const sync = getFileSync();
 
     try {
@@ -367,9 +385,13 @@ export default function lspExtension(pi: ExtensionAPI) {
         if (path) await sync.handleFileRead(path);
       }
 
-      if (isWriteToolResult(event) && !event.isError) {
+      if (isWrite && !event.isError) {
         const path = (event.input as any)?.path;
-        if (path) await sync.handleFileWrite(path);
+        if (path) {
+          // Only an observed absent path is Created; existing and unknown paths
+          // conservatively use Changed, including existing-but-untracked files.
+          await sync.handleFileWrite(path, existedBeforeWrite === false ? 1 : 2);
+        }
       }
 
       if (isEditToolResult(event) && !event.isError) {

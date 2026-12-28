@@ -1,6 +1,9 @@
 // Minimal LSP server over stdio for tests: answers initialize and hover, null for anything else.
 // Set FAKE_LSP_DIAGNOSTICS=empty or content to publish on didOpen/didChange.
 // FAKE_LSP_DIAGNOSTICS_DELAY_MS delays those publications; content mode reports lines containing ERROR.
+// FAKE_LSP_NOTIFICATION_LOG records each incoming notification as JSON-lines method/params.
+import { appendFileSync } from "node:fs";
+
 let buf = Buffer.alloc(0);
 const documents = new Map();
 const diagnosticsMode = process.env.FAKE_LSP_DIAGNOSTICS ?? "none";
@@ -31,6 +34,9 @@ const publishDiagnostics = (uri, text, delayMs) => {
 };
 const handle = ({ id, method, params }) => {
   if (method === "exit") process.exit(0);
+  if (id === undefined && method && process.env.FAKE_LSP_NOTIFICATION_LOG) {
+    appendFileSync(process.env.FAKE_LSP_NOTIFICATION_LOG, `${JSON.stringify({ method, params })}\n`);
+  }
   if (method === "textDocument/didOpen") {
     const { uri, text } = params.textDocument;
     documents.set(uri, text);

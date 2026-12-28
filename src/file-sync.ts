@@ -215,7 +215,7 @@ export class FileSync {
    * Handle a file being written/edited — sends didOpen or didChange.
    * Called from tool_result handler for `write` and `edit` tools.
    */
-  async handleFileWrite(filePath: string): Promise<void> {
+  async handleFileWrite(filePath: string, fileChangeType: 1 | 2 = 2): Promise<void> {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
     const languageId = this.manager.getLanguageId(absPath);
@@ -240,7 +240,7 @@ export class FileSync {
       setTimeout(() => {
         // Re-check: if still active, skip — another retry would be needed
         if (!this.isSyntheticDotActive(uri)) {
-          this.handleFileWrite(filePath).catch(() => {});
+          this.handleFileWrite(filePath, fileChangeType).catch(() => {});
         }
       }, 200);
       return;
@@ -265,10 +265,20 @@ export class FileSync {
         client.didOpen(uri, languageId, doc.version, content);
       }
       client.didSave(uri, content);
+      client.sendNotification("workspace/didChangeWatchedFiles", {
+        changes: [{ uri, type: fileChangeType }],
+      });
       this.touchAndEvict(uri);
     } catch {
       // File might not exist or be unreadable — ignore
     }
+  }
+
+  /** Whether this exact path is currently open on the given language's client. */
+  isPathTrackedForLanguage(filePath: string, languageId: string): boolean {
+    const absPath = this.manager.resolvePath(filePath);
+    const uri = this.manager.getFileUri(absPath);
+    return this.tracked.get(uri)?.languageId === languageId;
   }
 
   /**
