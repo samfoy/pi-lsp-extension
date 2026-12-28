@@ -40,6 +40,10 @@ var LspClient = class {
   _diagnostics = /* @__PURE__ */ new Map();
   _editGenerations = /* @__PURE__ */ new Map();
   _publishedGenerations = /* @__PURE__ */ new Map();
+  /** Includes server-pushed files that this client has not opened. */
+  _workspacePublishedUris = /* @__PURE__ */ new Set();
+  /** Closed lifecycles reject late publishes; unknown URIs remain cacheable. */
+  _closedUris = /* @__PURE__ */ new Set();
   /** No-version publishes for these URIs cannot safely establish freshness. */
   _uncertainPublishFreshness = /* @__PURE__ */ new Set();
   _initialized = false;
@@ -77,12 +81,19 @@ var LspClient = class {
   }
   /** Number of documents with a diagnostics publish since their latest open. */
   get publishedFileCount() {
-    return this._publishedGenerations.size;
+    return this._workspacePublishedUris.size;
   }
   resetDiagnosticsTracking(uri) {
     this._diagnostics.delete(uri);
     this._editGenerations.delete(uri);
     this._publishedGenerations.delete(uri);
+    this._workspacePublishedUris.delete(uri);
+  }
+  /** A disk save can invalidate diagnostics for any dependent open document. */
+  invalidateOpenDiagnostics() {
+    for (const [uri, generation] of this._editGenerations) {
+      this._editGenerations.set(uri, generation + 1);
+    }
   }
   /** Start the LSP server and perform the initialize handshake */
   async start() {
@@ -100,8 +111,14 @@ var LspClient = class {
       "textDocument/publishDiagnostics",
       (params) => {
         const editGeneration = this._editGenerations.get(params.uri);
-        if (editGeneration === void 0) return;
+        if (editGeneration === void 0) {
+          if (this._closedUris.has(params.uri)) return;
+          this._diagnostics.set(params.uri, params.diagnostics);
+          this._workspacePublishedUris.add(params.uri);
+          return;
+        }
         this._diagnostics.set(params.uri, params.diagnostics);
+        this._workspacePublishedUris.add(params.uri);
         if (this._uncertainPublishFreshness.has(params.uri)) {
           if (!this._publishedGenerations.has(params.uri)) {
             this._publishedGenerations.set(params.uri, editGeneration - 1);
@@ -313,6 +330,9 @@ var LspClient = class {
   }
   /** Send a notification to the LSP server */
   sendNotification(method, params) {
+    if (method === "workspace/didChangeWatchedFiles") {
+      this.invalidateOpenDiagnostics();
+    }
     if (!this.connection || !this._initialized) return;
     this.connection.sendNotification(method, params);
   }
@@ -321,6 +341,7 @@ var LspClient = class {
     if (this._editGenerations.has(uri)) {
       this._uncertainPublishFreshness.add(uri);
     }
+    this._closedUris.delete(uri);
     this.resetDiagnosticsTracking(uri);
     this._editGenerations.set(uri, 1);
     this.sendNotification("textDocument/didOpen", {
@@ -341,6 +362,7 @@ var LspClient = class {
   }
   /** Notify server that a document was saved to disk */
   didSave(uri, text) {
+    this.invalidateOpenDiagnostics();
     this.sendNotification("textDocument/didSave", {
       textDocument: { uri },
       ...text !== void 0 ? { text } : {}
@@ -349,6 +371,7 @@ var LspClient = class {
   /** Notify server of a closed document */
   didClose(uri) {
     this._uncertainPublishFreshness.add(uri);
+    this._closedUris.add(uri);
     this.resetDiagnosticsTracking(uri);
     this.sendNotification("textDocument/didClose", {
       textDocument: { uri }
@@ -497,6 +520,7 @@ var LspManager = class _LspManager {
   serverConfigs;
   rootDir;
   startingServers = /* @__PURE__ */ new Map();
+  restartingServers = /* @__PURE__ */ new Map();
   _workspace;
   _workspaceReady = false;
   _workspaceReadying = null;
@@ -506,6 +530,7 @@ var LspManager = class _LspManager {
   _shuttingDown = false;
   _restartAttempts = /* @__PURE__ */ new Map();
   _restartBackoff = /* @__PURE__ */ new Map();
+  clientResyncHandler = null;
   static MAX_RESTART_ATTEMPTS = 3;
   static INITIAL_BACKOFF_MS = 1e3;
   static MAX_BACKOFF_MS = 3e4;
@@ -532,6 +557,10 @@ var LspManager = class _LspManager {
   /** Update or add a server configuration */
   setServerConfig(languageId, config) {
     this.serverConfigs.set(languageId, config);
+  }
+  /** Set the FileSync hook used for initial, lazy, and automatic client resync. */
+  setClientResyncHandler(handler) {
+    this.clientResyncHandler = handler;
   }
   /** Set an explicit path to a Lombok jar for Java/jdtls support */
   setLombokJar(jarPath) {
@@ -740,7 +769,7 @@ var LspManager = class _LspManager {
     const languageId = this.getLanguageId(filePath);
     if (!languageId) return `No LSP server configured for file type: ${filePath}`;
     const waitHint = this.getExpectedStartTime(languageId);
-    if (this.startingServers.has(languageId)) {
+    if (this.startingServers.has(languageId) || this.restartingServers.has(languageId)) {
       return `LSP server for ${languageId} is starting. ${waitHint} Retry shortly.`;
     }
     const existing = this.clients.get(languageId);
@@ -780,7 +809,7 @@ var LspManager = class _LspManager {
       return existing;
     }
     const starting = this.startingServers.get(languageId);
-    if (starting) return null;
+    if (starting || this.restartingServers.has(languageId)) return null;
     const config = this.serverConfigs.get(languageId);
     if (!config) return null;
     const startPromise = this.startServer(languageId, config);
@@ -796,7 +825,7 @@ var LspManager = class _LspManager {
    * Check if a server is currently starting up for a language.
    */
   isServerStarting(languageId) {
-    return this.startingServers.has(languageId);
+    return this.startingServers.has(languageId) || this.restartingServers.has(languageId);
   }
   /**
    * Eagerly start LSP servers for the given languages in the background.
@@ -807,7 +836,7 @@ var LspManager = class _LspManager {
     for (const languageId of languageIds) {
       const existing = this.clients.get(languageId);
       if (existing && existing.initialized && !existing.disposed) continue;
-      if (this.startingServers.has(languageId)) continue;
+      if (this.startingServers.has(languageId) || this.restartingServers.has(languageId)) continue;
       const config = this.serverConfigs.get(languageId);
       if (!config) continue;
       const startPromise = this.startServer(languageId, config);
@@ -839,7 +868,7 @@ var LspManager = class _LspManager {
       this._workspaceReadying = null;
     }
   }
-  async startServer(languageId, config) {
+  async startServer(languageId, config, resynchronize = true) {
     await this.ensureWorkspace();
     const stateDir = this._workspace.stateDir;
     const folders = this._workspace.getWorkspaceFolders();
@@ -868,12 +897,7 @@ var LspManager = class _LspManager {
           onUnexpectedExit
         });
         await client2.start();
-        this.clients.set(languageId, client2);
-        this.startingServers.delete(languageId);
-        this._callbacks.onServerReady?.(languageId);
-        this._restartAttempts.delete(languageId);
-        this._restartBackoff.delete(languageId);
-        this.triggerPostInit(languageId, client2);
+        await this.activateClient(languageId, client2, resynchronize);
         return client2;
       } catch {
       }
@@ -904,12 +928,7 @@ var LspManager = class _LspManager {
               onUnexpectedExit
             });
             await client2.start();
-            this.clients.set(languageId, client2);
-            this.startingServers.delete(languageId);
-            this._callbacks.onServerReady?.(languageId);
-            this._restartAttempts.delete(languageId);
-            this._restartBackoff.delete(languageId);
-            this.triggerPostInit(languageId, client2);
+            await this.activateClient(languageId, client2, resynchronize);
             return client2;
           } catch (err) {
             lastErr = err;
@@ -938,12 +957,7 @@ var LspManager = class _LspManager {
     });
     try {
       await client.start();
-      this.clients.set(languageId, client);
-      this.startingServers.delete(languageId);
-      this._callbacks.onServerReady?.(languageId);
-      this._restartAttempts.delete(languageId);
-      this._restartBackoff.delete(languageId);
-      this.triggerPostInit(languageId, client);
+      await this.activateClient(languageId, client, resynchronize);
       return client;
     } catch (err) {
       this.startingServers.delete(languageId);
@@ -951,6 +965,23 @@ var LspManager = class _LspManager {
       this._callbacks.onServerError?.(languageId, message);
       throw new Error(message);
     }
+  }
+  /** Install a client only after FileSync has restored stale tracked state. */
+  async activateClient(languageId, client, resynchronize) {
+    this.clients.set(languageId, client);
+    try {
+      if (resynchronize) await this.clientResyncHandler?.(languageId, client);
+    } catch (error) {
+      if (this.clients.get(languageId) === client) this.clients.delete(languageId);
+      await client.shutdown().catch(() => {
+      });
+      throw error;
+    }
+    this.startingServers.delete(languageId);
+    this._callbacks.onServerReady?.(languageId);
+    this._restartAttempts.delete(languageId);
+    this._restartBackoff.delete(languageId);
+    this.triggerPostInit(languageId, client);
   }
   /**
    * Post-initialization hook for language-specific setup.
@@ -1080,6 +1111,7 @@ var LspManager = class _LspManager {
     await Promise.all(shutdowns);
     this.clients.clear();
     this.startingServers.clear();
+    this.restartingServers.clear();
   }
   /**
    * Restart a specific language server. Shuts down the existing client
@@ -1087,6 +1119,17 @@ var LspManager = class _LspManager {
    * Returns once the new server is initialized, or throws on failure.
    */
   async restartServer(languageId) {
+    const restartPromise = this.performRestart(languageId);
+    this.restartingServers.set(languageId, restartPromise);
+    try {
+      await restartPromise;
+    } finally {
+      if (this.restartingServers.get(languageId) === restartPromise) {
+        this.restartingServers.delete(languageId);
+      }
+    }
+  }
+  async performRestart(languageId) {
     const existing = this.clients.get(languageId);
     if (existing) {
       await existing.shutdown().catch(() => {
@@ -1102,7 +1145,15 @@ var LspManager = class _LspManager {
     }
     const config = this.serverConfigs.get(languageId);
     if (!config) throw new Error(`No server configured for ${languageId}`);
-    await this.startServer(languageId, config);
+    const startPromise = this.startServer(languageId, config, false);
+    this.startingServers.set(languageId, startPromise);
+    try {
+      await startPromise;
+    } finally {
+      if (this.startingServers.get(languageId) === startPromise) {
+        this.startingServers.delete(languageId);
+      }
+    }
   }
   /** Kill a running daemon for a language (if any) */
   killDaemon(languageId) {
@@ -1132,12 +1183,15 @@ var LspManager = class _LspManager {
 import fsPromises from "node:fs/promises";
 import { fileURLToPath as fileURLToPath2 } from "node:url";
 var MAX_TRACKED_DOCUMENTS = 100;
-var DIAGNOSTICS_STARTUP_TIMEOUT_MS = 1e4;
-var DIAGNOSTICS_STARTUP_POLL_MS = 25;
+var CLIENT_STARTUP_TIMEOUT_MS = 1e4;
+var CLIENT_STARTUP_POLL_MS = 25;
 var FileSync = class {
   constructor(manager, maxTracked) {
     this.manager = manager;
     this.maxTracked = maxTracked ?? MAX_TRACKED_DOCUMENTS;
+    this.manager.setClientResyncHandler?.(async (languageId) => {
+      await this.handleServerRestart(languageId);
+    });
   }
   manager;
   /** LRU map: most-recently-used documents are at the end (Map preserves insertion order) */
@@ -1146,6 +1200,9 @@ var FileSync = class {
   workspaceIndex = null;
   isSyntheticDotActive = () => false;
   maxTracked;
+  activeOperations = 0;
+  operationsDrained = null;
+  restartBarrier = null;
   /** Set the synthetic dot checker to coordinate with the completions tool */
   setSyntheticDotChecker(checker) {
     this.isSyntheticDotActive = checker;
@@ -1154,6 +1211,65 @@ var FileSync = class {
   setTreeSitter(treeSitter, workspaceIndex) {
     this.treeSitter = treeSitter;
     this.workspaceIndex = workspaceIndex ?? null;
+  }
+  /**
+   * Normal opens may overlap each other, but restart resynchronization is
+   * exclusive. The barrier is installed synchronously before restart awaits
+   * active operations, so no new open can slip into its restoration window.
+   */
+  async beginOperation() {
+    while (this.restartBarrier) await this.restartBarrier;
+    this.activeOperations++;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.activeOperations--;
+      if (this.activeOperations === 0 && this.operationsDrained) {
+        const drained = this.operationsDrained;
+        this.operationsDrained = null;
+        drained();
+      }
+    };
+  }
+  async beginRestart() {
+    while (this.restartBarrier) await this.restartBarrier;
+    let releaseBarrier;
+    this.restartBarrier = new Promise((resolve6) => {
+      releaseBarrier = resolve6;
+    });
+    if (this.activeOperations > 0) {
+      await new Promise((resolve6) => {
+        this.operationsDrained = resolve6;
+      });
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.restartBarrier = null;
+      releaseBarrier();
+    };
+  }
+  isCurrentClient(languageId, client) {
+    return !client.disposed && this.manager.getRunningClient(languageId) === client;
+  }
+  /** Wait for a lazy start instead of dropping writes issued during startup. */
+  async waitForClient(absPath, languageId) {
+    let client = await this.manager.getClientForFile(absPath).catch(() => null);
+    const startupDeadline = Date.now() + CLIENT_STARTUP_TIMEOUT_MS;
+    while (!client) {
+      client = this.manager.getRunningClient(languageId);
+      if (client) break;
+      if (!this.manager.isServerStarting(languageId)) {
+        throw new Error(`LSP server for ${languageId} failed to initialize`);
+      }
+      if (Date.now() >= startupDeadline) {
+        throw new Error(`Timed out waiting for the ${languageId} LSP server to start`);
+      }
+      await new Promise((resolve6) => setTimeout(resolve6, CLIENT_STARTUP_POLL_MS));
+    }
+    return client;
   }
   /**
    * Touch a URI in the LRU — moves it to the end (most-recently-used position).
@@ -1170,11 +1286,31 @@ var FileSync = class {
       if (oldest.done) break;
       const [evictUri, evictDoc] = oldest.value;
       this.tracked.delete(evictUri);
-      const client = this.manager.getRunningClient(evictDoc.languageId);
-      if (client) {
-        client.didClose(evictUri);
-      }
+      evictDoc.client.didClose(evictUri);
     }
+  }
+  /**
+   * Open from disk only if the captured client is still current. A false
+   * result asks the caller to retry; concurrent opens on that client win.
+   */
+  async openFromDisk(client, absPath, uri, languageId) {
+    const alreadyOpen = this.tracked.get(uri);
+    if (alreadyOpen?.client === client) {
+      this.touchAndEvict(uri);
+      return true;
+    }
+    const content = await fsPromises.readFile(absPath, "utf-8");
+    if (!this.isCurrentClient(languageId, client)) return false;
+    const concurrentlyOpened = this.tracked.get(uri);
+    if (concurrentlyOpened?.client === client) {
+      this.touchAndEvict(uri);
+      return true;
+    }
+    const doc = { uri, languageId, version: 1, client };
+    client.didOpen(uri, languageId, doc.version, content);
+    this.tracked.set(uri, doc);
+    this.touchAndEvict(uri);
+    return true;
   }
   /**
    * Handle a file being read — sends didOpen if not yet tracked.
@@ -1183,25 +1319,25 @@ var FileSync = class {
   async handleFileRead(filePath) {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
-    if (this.tracked.has(uri)) {
-      this.touchAndEvict(uri);
-      return;
-    }
     const languageId = this.manager.getLanguageId(absPath);
     if (!languageId) return;
-    const client = this.manager.getRunningClient(languageId);
-    if (!client) return;
-    try {
-      const content = await fsPromises.readFile(absPath, "utf-8");
-      if (this.tracked.has(uri)) {
+    for (; ; ) {
+      const client = this.manager.getRunningClient(languageId);
+      if (!client) return;
+      const existing = this.tracked.get(uri);
+      if (existing?.client === client) {
         this.touchAndEvict(uri);
         return;
       }
-      const doc = { uri, languageId, version: 1 };
-      this.tracked.set(uri, doc);
-      client.didOpen(uri, languageId, doc.version, content);
-      this.touchAndEvict(uri);
-    } catch {
+      const release = await this.beginOperation();
+      try {
+        if (!this.isCurrentClient(languageId, client)) continue;
+        if (await this.openFromDisk(client, absPath, uri, languageId)) return;
+      } catch {
+        return;
+      } finally {
+        release();
+      }
     }
   }
   /**
@@ -1212,76 +1348,71 @@ var FileSync = class {
   async ensureOpenForDiagnostics(filePath) {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
-    if (this.tracked.has(uri)) {
-      this.touchAndEvict(uri);
-      return;
-    }
     const languageId = this.manager.getLanguageId(absPath);
     if (!languageId) return;
     if (!this.manager.getConfiguredLanguages().includes(languageId)) return;
-    let client = await this.manager.getClientForFile(absPath).catch(() => null);
-    const startupDeadline = Date.now() + DIAGNOSTICS_STARTUP_TIMEOUT_MS;
-    while (!client) {
-      client = this.manager.getRunningClient(languageId);
-      if (client) break;
-      if (!this.manager.isServerStarting(languageId)) {
-        throw new Error(`LSP server for ${languageId} failed to initialize; diagnostics cannot open ${absPath}`);
-      }
-      if (Date.now() >= startupDeadline) {
-        throw new Error(`Timed out waiting for the ${languageId} LSP server to start; diagnostics cannot open ${absPath}`);
-      }
-      await new Promise((resolve6) => setTimeout(resolve6, DIAGNOSTICS_STARTUP_POLL_MS));
-    }
-    try {
-      const content = await fsPromises.readFile(absPath, "utf-8");
-      if (this.tracked.has(uri)) {
+    for (; ; ) {
+      const client = await this.waitForClient(absPath, languageId);
+      const existing = this.tracked.get(uri);
+      if (existing?.client === client) {
         this.touchAndEvict(uri);
         return;
       }
-      const doc = { uri, languageId, version: 1 };
-      this.tracked.set(uri, doc);
-      client.didOpen(uri, languageId, doc.version, content);
-      this.touchAndEvict(uri);
-    } catch {
+      const release = await this.beginOperation();
+      try {
+        if (!this.isCurrentClient(languageId, client)) continue;
+        if (await this.openFromDisk(client, absPath, uri, languageId)) return;
+      } catch {
+        return;
+      } finally {
+        release();
+      }
     }
   }
-  /**
-   * Strictly reopen one document after restart, leaving any concurrently
-   * installed live entry untouched and tracking only a successful didOpen.
-   */
+  /** Reopen one document while restart holds the exclusive operation barrier. */
   async reopenAfterRestart(client, doc) {
     const content = await fsPromises.readFile(fileURLToPath2(doc.uri), "utf-8");
-    if (this.tracked.has(doc.uri)) {
+    if (!this.isCurrentClient(doc.languageId, client)) {
+      throw new Error(`LSP client for ${doc.languageId} was replaced during restart resynchronization`);
+    }
+    const existing = this.tracked.get(doc.uri);
+    if (existing?.client === client) {
       this.touchAndEvict(doc.uri);
       return;
     }
-    const reopened = { uri: doc.uri, languageId: doc.languageId, version: 1 };
+    const reopened = { uri: doc.uri, languageId: doc.languageId, version: 1, client };
     client.didOpen(doc.uri, doc.languageId, reopened.version, content);
     this.tracked.set(doc.uri, reopened);
     this.touchAndEvict(doc.uri);
   }
   /**
-   * Reopen this language's tracked documents on an already-restarted client.
-   * Other languages keep their live versions and LRU positions.
+   * Reopen this language's stale tracked documents on an already-restarted
+   * client. Entries already opened on that client and other languages remain.
    */
   async handleServerRestart(languageId) {
-    const client = this.manager.getRunningClient(languageId);
-    if (!client) {
-      throw new Error(`No running LSP client for ${languageId}; cannot resynchronize tracked documents`);
-    }
-    const documents = [...this.tracked.values()].filter((doc) => doc.languageId === languageId);
-    for (const doc of documents) {
-      this.tracked.delete(doc.uri);
-    }
-    for (let index = 0; index < documents.length; index++) {
-      try {
-        await this.reopenAfterRestart(client, documents[index]);
-      } catch (error) {
-        for (const pending of documents.slice(index)) {
-          if (!this.tracked.has(pending.uri)) this.tracked.set(pending.uri, pending);
-        }
-        throw error;
+    const release = await this.beginRestart();
+    try {
+      const client = this.manager.getRunningClient(languageId);
+      if (!client) {
+        throw new Error(`No running LSP client for ${languageId}; cannot resynchronize tracked documents`);
       }
+      const documents = [...this.tracked.values()].filter(
+        (doc) => doc.languageId === languageId && doc.client !== client
+      );
+      for (const doc of documents) this.tracked.delete(doc.uri);
+      for (let index = 0; index < documents.length; index++) {
+        try {
+          await this.reopenAfterRestart(client, documents[index]);
+        } catch (error) {
+          if (error?.code === "ENOENT") continue;
+          for (const pending of documents.slice(index)) {
+            if (!this.tracked.has(pending.uri)) this.tracked.set(pending.uri, pending);
+          }
+          throw error;
+        }
+      }
+    } finally {
+      release();
     }
   }
   /**
@@ -1309,32 +1440,43 @@ var FileSync = class {
       }, 200);
       return;
     }
-    const client = await this.manager.getClientForFile(absPath).catch(() => null);
-    if (!client) return;
-    try {
-      const content = await fsPromises.readFile(absPath, "utf-8");
-      const existing = this.tracked.get(uri);
-      if (existing) {
-        existing.version++;
-        client.didChange(uri, existing.version, content);
-      } else {
-        const doc = { uri, languageId, version: 1 };
-        this.tracked.set(uri, doc);
-        client.didOpen(uri, languageId, doc.version, content);
+    for (; ; ) {
+      const client = await this.waitForClient(absPath, languageId).catch(() => null);
+      if (!client) return;
+      const release = await this.beginOperation();
+      try {
+        if (!this.isCurrentClient(languageId, client)) continue;
+        const content = await fsPromises.readFile(absPath, "utf-8");
+        if (!this.isCurrentClient(languageId, client)) continue;
+        const existing = this.tracked.get(uri);
+        if (existing?.client === client) {
+          const nextVersion = existing.version + 1;
+          client.didChange(uri, nextVersion, content);
+          existing.version = nextVersion;
+        } else {
+          const doc = { uri, languageId, version: 1, client };
+          client.didOpen(uri, languageId, doc.version, content);
+          this.tracked.set(uri, doc);
+        }
+        client.didSave(uri, content);
+        client.sendNotification("workspace/didChangeWatchedFiles", {
+          changes: [{ uri, type: fileChangeType }]
+        });
+        this.touchAndEvict(uri);
+        return;
+      } catch {
+        return;
+      } finally {
+        release();
       }
-      client.didSave(uri, content);
-      client.sendNotification("workspace/didChangeWatchedFiles", {
-        changes: [{ uri, type: fileChangeType }]
-      });
-      this.touchAndEvict(uri);
-    } catch {
     }
   }
-  /** Whether this exact path is currently open on the given language's client. */
+  /** Whether this exact path is open on the given language's current client. */
   isPathTrackedForLanguage(filePath, languageId) {
     const absPath = this.manager.resolvePath(filePath);
     const uri = this.manager.getFileUri(absPath);
-    return this.tracked.get(uri)?.languageId === languageId;
+    const doc = this.tracked.get(uri);
+    return doc?.languageId === languageId && doc.client === this.manager.getRunningClient(languageId);
   }
   /**
    * Get the current tracked version for a URI, or null if not tracked.
@@ -1352,9 +1494,7 @@ var FileSync = class {
    */
   setTrackedVersion(uri, version) {
     const doc = this.tracked.get(uri);
-    if (doc) {
-      doc.version = version;
-    }
+    if (doc) doc.version = version;
   }
   /** Get the number of tracked documents */
   get trackedCount() {
